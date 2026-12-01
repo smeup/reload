@@ -44,6 +44,12 @@ class ReadInstruction(var method: ReadMethod, var keys: List<String>) {
  *  into [com.smeup.dbnative.file.Result.rrn] instead. */
 internal const val RRN_COLUMN = "RRN__"
 
+/** Name of the column that makes a table a *session table*: it holds the id of the session that owns
+ *  each row (see `ConnectionProvider.currentSessionIdOrNull`). Like `__RNN` it is a convention column
+ *  that is not part of the RPG-visible [FileMetadata.fields]: reload fills it on WRITE and restricts
+ *  every read, update and delete to the current session. */
+internal const val SESSION_ID_COLUMN = "__SID"
+
 class Native2SQL(
     val fileMetadata: FileMetadata,
     private val dialect: SQLDialect = DefaultSQLDialect(),
@@ -52,10 +58,46 @@ class Native2SQL(
      *  RRN projection entirely (so [com.smeup.dbnative.file.Result.rrn] just stays null) and
      *  [checkKeys] fails fast, rather than than letting a query fail with "column ... does not
      *  exist", if the caller actually tries to address a row by RRN. */
-    private val hasRrnColumn: Boolean = true
+    private val hasRrnColumn: Boolean = true,
+    /** Session id of a session table (a table with the [SESSION_ID_COLUMN] column, see [SQLDBFile]),
+     *  null for an ordinary table. When not null every statement built here is restricted to the
+     *  rows of that session: `"__SID" = ?` is added to its `WHERE`, with the value bound first. */
+    private val sessionId: String? = null
 ) {
+    /** `"__SID" = ?` for a session table, null otherwise. */
+    private val sessionPredicate: String? = sessionId?.let { "\"$SESSION_ID_COLUMN\" = ?" }
+
+    /** [where] restricted to the rows of the session (a no-op for an ordinary table). [where] is wrapped in
+     *  parentheses because the dialects may produce `OR` conditions. */
+    private fun restrictedToSession(where: String): String =
+        if (sessionPredicate == null) where else "$sessionPredicate AND ($where)"
+
+    /** [params] preceded by the session id, matching [restrictedToSession] / [sessionPredicate]. */
+    private fun withSessionParam(params: List<String>): List<String> =
+        if (sessionId == null) params else listOf(sessionId) + params
+
     private var lastReadInstruction: ReadInstruction? = null
     private var lastPositioningInstruction: PositioningInstruction? = null
+
+    /** Logical key (see [effectiveKeys]) of the record retrieved by the last successful CHAIN, null otherwise.
+     *  It lets a READ/READP issued right after the CHAIN continue from that record, as on IBM i. */
+    private var lastChainedKeys: List<String>? = null
+
+    /** RRN of the record of [lastChainedKeys] (null for unkeyed files, or when the table has no `__RNN`). */
+    private var lastChainedRrn: String? = null
+
+    /** Set by the READ/READP... issued right after a CHAIN: RRN of the chained record. While set, the positioning
+     *  query also returns the records with the SAME key as the chained one that follow (precede) it by RRN, so
+     *  duplicate keys are not skipped. Cleared by any new positioning, by CHAIN and by the page resume. */
+    private var continuationRrn: String? = null
+
+    /** State before the last CHAIN, to put it back when the CHAIN finds nothing (see [chainNotFound]). */
+    private class StateBeforeChain(
+        val read: ReadInstruction?,
+        val positioning: PositioningInstruction?,
+        val continuationRrn: String?
+    )
+    private var stateBeforeChain: StateBeforeChain? = null
 
     /** True when this file is unkeyed (arrival-sequence): CHAIN/SETLL/SETGT/READE/READPE
      *  operate by Relative Record Number instead of by key. */
@@ -166,6 +208,46 @@ class Native2SQL(
         checkKeys(keys)
         lastPositioningInstruction = PositioningInstruction(method, keys)
         lastReadInstruction = null
+        lastChainedKeys = null
+        lastChainedRrn = null
+        continuationRrn = null
+    }
+
+    /**
+     * To be called after a CHAIN that found [record] (the record as read, RRN_COLUMN included).
+     * A following READ/READE (READP/READPE) returns the record after (before) it, like on IBM i.
+     */
+    fun setChainedRecord(record: Record) {
+        lastChainedKeys = effectiveKeys.map { record[it].orEmpty() }
+        lastChainedRrn = if (rrnMode || !hasRrnColumn) null else record[RRN_COLUMN]?.trim()?.takeIf { it.isNotEmpty() }
+        stateBeforeChain = null
+    }
+
+    /**
+     * To be called after a CHAIN that found nothing: on IBM i the file position is left as it was before the CHAIN.
+     * [previousRecord] is the last record read before the CHAIN (null if none).
+     */
+    fun chainNotFound(previousRecord: Record?) {
+        val before = stateBeforeChain
+        stateBeforeChain = null
+        lastChainedKeys = null
+        lastChainedRrn = null
+        continuationRrn = null
+        when {
+            before == null || (before.read == null && before.positioning == null) -> clear()
+            before.read == null -> {
+                // SETLL/SETGT still waiting for its read
+                lastPositioningInstruction = before.positioning
+                lastReadInstruction = null
+                continuationRrn = before.continuationRrn
+            }
+            previousRecord != null -> {
+                // something was read: continue from the last record read, as after a successful CHAIN of it
+                lastReadInstruction = ReadInstruction(ReadMethod.CHAIN, emptyList())
+                setChainedRecord(previousRecord)
+            }
+            else -> clear()
+        }
     }
 
     /**
@@ -204,6 +286,23 @@ class Native2SQL(
     fun setRead(method: ReadMethod, keys: List<String>? = null): Boolean {
         checkKeys(keys ?: emptyList())
         var executeQuery = false
+        val chainedKeys = lastChainedKeys
+        if (method == ReadMethod.CHAIN) {
+            stateBeforeChain = StateBeforeChain(lastReadInstruction, lastPositioningInstruction, continuationRrn)
+        } else {
+            stateBeforeChain = null
+        }
+        if (chainedKeys != null && lastReadInstruction?.method == ReadMethod.CHAIN && method != ReadMethod.CHAIN) {
+            // READ/READE/READP/READPE right after a successful CHAIN: the chained record is the current one, so
+            // continue from it (forward: strictly after, backward: strictly before), as a SETGT/SETLL on its key
+            // would, and (keyed file with __RNN) following the duplicates of that key by RRN.
+            lastPositioningInstruction = PositioningInstruction(
+                if (method.forward) PositioningMethod.SETGT else PositioningMethod.SETLL, chainedKeys)
+            continuationRrn = lastChainedRrn
+            lastReadInstruction = null
+        }
+        lastChainedKeys = null
+        lastChainedRrn = null
         when (method) {
             ReadMethod.READPE, ReadMethod.READE -> {
                 val coherent = keys?.let { isCoherent(keys) } ?: true
@@ -216,6 +315,7 @@ class Native2SQL(
             ReadMethod.READP -> checkPositioning()
             ReadMethod.CHAIN -> {
                 lastPositioningInstruction = null
+                continuationRrn = null
                 executeQuery = true
             }
         }
@@ -232,6 +332,10 @@ class Native2SQL(
     fun clear() {
         lastReadInstruction = null
         lastPositioningInstruction = null
+        lastChainedKeys = null
+        lastChainedRrn = null
+        continuationRrn = null
+        stateBeforeChain = null
     }
 
     fun getLastKeys() =
@@ -317,6 +421,14 @@ class Native2SQL(
         return listOf(Pair("$expr ${cmp.symbol} ${dialect.rrnParameterPlaceholder()}", buildReplacements(listOf(positioningKey))))
     }
 
+    /** Records with exactly the key [keys] that come after ([forward]) / before the record with RRN [rrn]. */
+    private fun sameKeyByRrn(keys: List<String>, rrn: String, forward: Boolean): Pair<String, List<String>> {
+        val sameKey = effectiveKeys.joinToString(" AND ") { "\"$it\" = ?" }
+        val cmp = if (forward) Comparison.GT else Comparison.LT
+        val where = "$sameKey AND ${dialect.rrnSelectExpression(quotedTableName())} ${cmp.symbol} ${dialect.rrnParameterPlaceholder()}"
+        return Pair(where, buildReplacements(keys) + rrn)
+    }
+
     private fun buildDialectPositioningSQL(columns: String, tableName: String, forward: Boolean): Pair<String, List<String>> {
         val inst = lastPositioningInstruction!!
         val conditions = directRrnExpr()?.let { expr ->
@@ -324,11 +436,17 @@ class Native2SQL(
         } ?: dialect.buildPositioningConditions(
             effectiveKeys, inst.keys, inst.method, forward, ::buildReplacements
         )
-        var sql = conditions.joinToString(" UNION ") { (where, _) ->
-            "SELECT $columns FROM $tableName WHERE $where"
+        val tieBreakRrn = continuationRrn?.takeIf { !rrnMode && hasRrnColumn }
+        val allConditions = if (tieBreakRrn == null) conditions else conditions + sameKeyByRrn(inst.keys, tieBreakRrn, forward)
+        var sql = allConditions.joinToString(" UNION ") { (where, _) ->
+            "SELECT $columns FROM $tableName WHERE ${restrictedToSession(where)}"
         } + " ${getSQLOrderByClause()}"
+        if (tieBreakRrn != null) {
+            // duplicates of the chained key are read in RRN order (arrival order)
+            sql += ", \"$RRN_COLUMN\" ${getSortOrder().symbol}"
+        }
         dialect.pageSize()?.let { sql += " FETCH FIRST $it ROWS ONLY" }
-        return Pair(sql, conditions.flatMap { it.second })
+        return Pair(sql, allConditions.flatMap { withSessionParam(it.second) })
     }
 
     /**
@@ -353,21 +471,31 @@ class Native2SQL(
         val resumeMethod = if (forward) PositioningMethod.SETGT else PositioningMethod.SETLL
         val resumeKeys = effectiveKeys.map { lastRecord[it].orEmpty() }
         lastPositioningInstruction = PositioningInstruction(resumeMethod, resumeKeys)
+        continuationRrn = null
         return buildDialectPositioningSQL(outerColumns(), quotedTableName(), forward)
     }
 
+    /**
+     * SQL behind `%EQUAL` after a SETLL: it only has to tell whether at least one row has the
+     * positioned key, and [SQLDBFile.equal] reads just the first row of the result. Without a cap
+     * the driver may ship every matching row (PostgreSQL does, with no fetch size), which for a
+     * low-selectivity key is thousands of rows per SETLL. Capped to one row with the same
+     * `FETCH FIRST` the dialect already accepts for paging ([SQLDialect.pageSize] non-null), so a
+     * dialect that opted out of `FETCH FIRST` keeps the uncapped statement.
+     */
     fun getReadSqlStatement(): Pair<String, List<String>> {
         checkPositioning()
         val n = lastPositioningInstruction!!.keys.size
-        return Pair(
-            getSQL(
-                outerColumns(),
-                (0 until n).map { keyExpr(it) },
-                (0 until n).map { placeholderFor(it) },
-                Comparison.EQ,
-                quotedTableName()
-            ), lastPositioningInstruction!!.keys
+        var sql = getSQL(
+            outerColumns(),
+            (0 until n).map { keyExpr(it) },
+            (0 until n).map { placeholderFor(it) },
+            Comparison.EQ,
+            quotedTableName(),
+            sessionPredicate
         )
+        dialect.pageSize()?.let { sql += " FETCH FIRST 1 ROWS ONLY" }
+        return Pair(sql, withSessionParam(lastPositioningInstruction!!.keys))
     }
 
     fun getSQLStatement(): Pair<String, List<String>> {
@@ -381,8 +509,9 @@ class Native2SQL(
                         (0 until n).map { keyExpr(it) },
                         (0 until n).map { placeholderFor(it) },
                         Comparison.EQ,
-                        quotedTableName()
-                    ), lastReadInstruction!!.keys
+                        quotedTableName(),
+                        sessionPredicate
+                    ), withSessionParam(lastReadInstruction!!.keys)
                 )
             }
 
@@ -417,7 +546,8 @@ class Native2SQL(
             // out when the column is missing (directRrnExpr() is rrnMode-only, hasRrnColumn-blind)
             // or for a keyed file, whose plain-READ order was never guaranteed either way.
             val orderBy = directRrnExpr()?.takeIf { hasRrnColumn }?.let { " ORDER BY $it ASC" }.orEmpty()
-            return Pair("SELECT $columns FROM $tableName$orderBy", emptyList())
+            val where = sessionPredicate?.let { " WHERE $it" }.orEmpty()
+            return Pair("SELECT $columns FROM $tableName$where$orderBy", withSessionParam(emptyList()))
         }
         return buildDialectPositioningSQL(columns, tableName, lastReadInstruction!!.method.forward)
     }
@@ -434,7 +564,9 @@ class Native2SQL(
             replacements.addAll(buildReplacements(lastReadInstruction!!.keys))
 
             return Pair(
-                "SELECT $columns FROM ${quotedTableName()} WHERE " + value.removeSuffix(" AND "), replacements
+                "SELECT $columns FROM ${quotedTableName()} WHERE " +
+                    restrictedToSession(value.removeSuffix(" AND ")),
+                withSessionParam(replacements)
             )
         } else {
             return buildDialectPositioningSQL(outerColumns(), quotedTableName(), lastReadInstruction!!.method.forward)
@@ -446,11 +578,20 @@ class Native2SQL(
  *  see [Native2SQL.keyExpr]), not bare column names, so no further quoting happens here.
  *  [placeholders] pairs a bound-parameter placeholder with each [keyExprs] entry at the same
  *  index - see [Native2SQL.placeholderFor]. */
-private fun getSQL(columns: String, keyExprs: List<String>, placeholders: List<String>, comparison: Comparison, fromClause: String): String {
+private fun getSQL(
+    columns: String,
+    keyExprs: List<String>,
+    placeholders: List<String>,
+    comparison: Comparison,
+    fromClause: String,
+    sessionPredicate: String? = null
+): String {
 
-    val conditions = keyExprs.mapIndexed { index, keyExpr ->
+    val keyConditions = keyExprs.mapIndexed { index, keyExpr ->
         "$keyExpr ${if (index < keyExprs.size - 1) Comparison.EQ.symbol else comparison.symbol} ${placeholders[index]}"
-    }.joinToString(" AND ")
+    }
+    // the session predicate comes first, so its value is the first bound parameter (see Native2SQL.withSessionParam)
+    val conditions = (listOfNotNull(sessionPredicate) + keyConditions).joinToString(" AND ")
 
     return "SELECT $columns FROM $fromClause WHERE $conditions"
 }

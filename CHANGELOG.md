@@ -5,6 +5,34 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [2.1.0] - 2026-12-01
+
+### Breaking Changes
+
+- None identified. Note that the HikariCP dependency moved from 5.1.0 to 7.0.2 (`1315c64`), a
+  major bump that downstream projects pinning HikariCP should be aware of.
+
+### Added
+
+- Session tables: rows tied to a session through the `__SID` column. (`777459f`)
+- `DBFile.resetPosition`. (`752e842`)
+
+### Changed
+
+- `%EQUAL` probe query capped to one row. (`7b09cb4`)
+- Log messages in `SQLDBFile` are built lazily. (`519c721`)
+- Open files with the metadata passed in, keeping the register in memory; `__RNN` column probed once
+  per table instead of at every file open. (`3c25905`, `b6671a6`)
+- Dependency updates: gson 2.14.0, PostgreSQL driver, OpenTelemetry API, test DB drivers, GitHub
+  Actions. Automatic Maven Central deploy disabled in CI. (`bdeab91`, `cd3dbc6`, `4e654e4`, `9c98fa9`)
+
+### Fixed
+
+- Allow READ/READP after CHAIN. (`752e842`)
+- Session tables: findings of the code review. (`32424f5`)
+- Fall back to searched DELETE/UPDATE by RRN on read-only cursors and on PostgreSQL files without
+  declared keys. (`77fb02e`, `45b02d6`)
+
 ## [2.0.0] - 2026-09-23
 
 ### Breaking Changes

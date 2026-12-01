@@ -18,6 +18,7 @@
 package com.smeup.dbnative.sql
 
 
+import com.smeup.dbnative.ConnectionProvider
 import com.smeup.dbnative.file.DBFile
 import com.smeup.dbnative.file.Record
 import com.smeup.dbnative.file.Result
@@ -29,6 +30,7 @@ import com.smeup.dbnative.model.FileMetadata
 import java.sql.Connection
 import java.sql.PreparedStatement
 import java.sql.ResultSet
+import java.sql.SQLException
 import kotlin.system.measureTimeMillis
 
 class SQLDBFile(
@@ -40,6 +42,9 @@ class SQLDBFile(
 
     private var preparedStatements: MutableMap<String, PreparedStatement> = mutableMapOf()
     private var resultSet: ResultSet? = null
+    /** False when the current [resultSet] is known not to support positioned delete/update, see
+     *  [SQLDialect.isResultSetUpdatable]; reset on every [executeQuery]. */
+    private var resultSetUpdatable: Boolean = true
     private var actualRecord: Record? = null
 
     private var lastNativeMethod: NativeMethod? = null
@@ -50,18 +55,56 @@ class SQLDBFile(
      *  opportunistic RRN projection is skipped, never that a query fails. The failure itself is
      *  still logged so a broken probe doesn't masquerade as "no __RNN column". */
     private val hasRrnColumn: Boolean = try {
-        !dialect.requiresRrnColumn() || connection.hasColumn(fileMetadata.tableName, "__RNN")
+        !dialect.requiresRrnColumn() || connection.hasColumnCached(fileMetadata.tableName, "__RNN")
     } catch (e: Exception) {
         logEvent(LoggingKey.connection, "Failed to probe __RNN column on ${fileMetadata.tableName}, assuming absent: ${e.message}")
         false
     }
 
-    private var adapter: Native2SQL = Native2SQL(this.fileMetadata, dialect, hasRrnColumn)
+    /** Id of the session this file is bound to when its table is a *session table* (it has the
+     *  [SESSION_ID_COLUMN] column, see [hasSessionColumnCached]), null for an ordinary table.
+     *  The id comes from the active [ConnectionProvider] scope ([ReloadContext.sessionId]). Every
+     *  statement of a session file is restricted to the rows of that session, WRITE stamps it.
+     *
+     *  Resolved lazily, at the first operation, not when the file is opened: an application may open a
+     *  file before the table exists and create it afterwards (a work file created on demand, e.g. QTEMP
+     *  emulation); deciding at open time would leave such a file unfiltered for good.
+     *
+     *  Unlike the `__RNN` probe it fails closed: when the probe fails, or when the table is a session table but no
+     *  session is active, the operation fails, because carrying on would read (or write) the rows of every session.
+     *  A failing probe cannot be told from "an ordinary table" and `lazy` would remember the wrong answer for the
+     *  life of the file, so it is an error whether or not a session is bound. */
+    private val sessionId: String? by lazy {
+        val currentSessionId = ConnectionProvider.currentSessionIdOrNull()
+        val isSessionTable = try {
+            connection.hasSessionColumnCached(fileMetadata.tableName, SESSION_ID_COLUMN)
+        } catch (e: Exception) {
+            throw IllegalStateException(
+                "Failed to probe $SESSION_ID_COLUMN column on ${fileMetadata.tableName}: ${e.message}", e
+            )
+        }
+        when {
+            !isSessionTable -> null
+            currentSessionId == null -> throw IllegalStateException(
+                "Table \"${fileMetadata.tableName}\" is a session table (it has the $SESSION_ID_COLUMN column) " +
+                    "but no session id is bound to the current scope: use it inside ConnectionProvider.withScope " +
+                    "passing a ReloadContext with the sessionId"
+            )
+            else -> currentSessionId
+        }
+    }
+
+    private val adapter: Native2SQL by lazy { Native2SQL(this.fileMetadata, dialect, hasRrnColumn, sessionId) }
     private var eof: Boolean = false
     private var rowsInCurrentPage: Int = 0
 
     private fun logEvent(loggingKey: LoggingKey, message: String, elapsedTime: Long? = null) =
         logger?.logEvent(loggingKey, message, elapsedTime, lastNativeMethod, fileMetadata.name)
+
+    /** Same as above, but the message is built only when the event is going to be delivered. */
+    private inline fun logEvent(loggingKey: LoggingKey, message: () -> String) {
+        logger?.let { if (it.isEnabled(loggingKey)) it.logEvent(loggingKey, message(), null, lastNativeMethod, fileMetadata.name) }
+    }
 
 
     override fun setll(key: String): Boolean {
@@ -70,7 +113,7 @@ class SQLDBFile(
 
     override fun setll(keys: List<String>): Boolean {
         lastNativeMethod = NativeMethod.setll
-        logEvent(LoggingKey.native_access_method, "Executing setll on keys $keys")
+        logEvent(LoggingKey.native_access_method) { "Executing setll on keys $keys" }
 
         adapter.setPositioning(PositioningMethod.SETLL, keys)
         return true
@@ -82,7 +125,7 @@ class SQLDBFile(
 
     override fun setgt(keys: List<String>): Boolean {
         lastNativeMethod = NativeMethod.setgt
-        logEvent(LoggingKey.native_access_method, "Executing setgt on keys $keys")
+        logEvent(LoggingKey.native_access_method) { "Executing setgt on keys $keys" }
 
         adapter.setPositioning(PositioningMethod.SETGT, keys)
         return true
@@ -95,12 +138,20 @@ class SQLDBFile(
     override fun chain(keys: List<String>): Result {
         val telemetrySpan = TelemetrySpan("CHAIN Execution")
         lastNativeMethod = NativeMethod.chain
-        logEvent(LoggingKey.native_access_method, "Executing chain on keys $keys")
+        logEvent(LoggingKey.native_access_method) { "Executing chain on keys $keys" }
+        val recordBeforeChain = actualRecord
         adapter.setRead(ReadMethod.CHAIN, keys)
         val result: Result
         measureTimeMillis {
             executeQuery(adapter.getSQLStatement())
             result = readNextFromResultSet(true)
+            if (result.record.isNotEmpty()) {
+                actualRecord?.let { adapter.setChainedRecord(it) }
+            } else {
+                // not found: the file position stays where it was (IBM i), the next READ continues from there
+                // (eof stays true for the caller of the CHAIN; the next read runs its query and resets it)
+                adapter.chainNotFound(recordBeforeChain)
+            }
         }.apply {
             logEvent(LoggingKey.native_access_method, "chain executed", this)
         }
@@ -183,7 +234,7 @@ class SQLDBFile(
 
     override fun readEqual(keys: List<String>): Result {
         lastNativeMethod = NativeMethod.readEqual
-        logEvent(LoggingKey.native_access_method, "Executing readEqual on keys $keys")
+        logEvent(LoggingKey.native_access_method) { "Executing readEqual on keys $keys" }
         val read: Result
         var queryError = false
         measureTimeMillis {
@@ -216,7 +267,7 @@ class SQLDBFile(
     override fun readPreviousEqual(keys: List<String>): Result {
         lastNativeMethod = NativeMethod.readPreviousEqual
         val telemetrySpan = TelemetrySpan("READPE Execution")
-        logEvent(LoggingKey.native_access_method, "Executing readPreviousEqual on keys $keys")
+        logEvent(LoggingKey.native_access_method) { "Executing readPreviousEqual on keys $keys" }
         val read: Result
         var queryError = false
         measureTimeMillis {
@@ -241,15 +292,16 @@ class SQLDBFile(
     override fun write(record: Record): Result {
         lastNativeMethod = NativeMethod.write
         val telemetrySpan = TelemetrySpan("WRITE Execution")
-        logEvent(
-            LoggingKey.native_access_method,
+        logEvent(LoggingKey.native_access_method) {
             "Executing write for record $record: with autocommit=${connection.autoCommit}"
-        )
+        }
         measureTimeMillis {
             // TODO: manage errors
-            val sql = fileMetadata.tableName.insertSQL(record)
+            // a session table row is always stamped with the id of the current session, whatever the caller sent
+            val toInsert = sessionId?.let { sid -> record.duplicate().also { it[SESSION_ID_COLUMN] = sid } } ?: record
+            val sql = fileMetadata.tableName.insertSQL(toInsert)
             connection.prepareStatement(sql).use { it ->
-                it.bind(record.values.map { it })
+                it.bind(toInsert.values.map { it })
                 it.execute()
             }
         }.apply {
@@ -286,14 +338,14 @@ class SQLDBFile(
         }
         val telemetrySpan = TelemetrySpan("UPDATE Execution")
         lastNativeMethod = NativeMethod.update
-        logEvent(
-            LoggingKey.native_access_method,
+        logEvent(LoggingKey.native_access_method) {
             "Executing update record $actualRecord to $record with autocommit=${connection.autoCommit}"
-        )
+        }
         measureTimeMillis {
             // record before update is "actualRecord"
             // record post update will be "record"
             var atLeastOneFieldChanged = false
+            val changedFields = linkedMapOf<String, String>()
             actualRecord?.forEach {
                 // actualRecord carries RRN_COLUMN (kept for getResumeSqlStatement/lastReadMatchRecord
                 // on the *next* read - see readNextFromResultSet) even for a keyed file, on dialects
@@ -303,11 +355,21 @@ class SQLDBFile(
                 val fieldValue = record.getValue(it.key)
                 if (fieldValue != it.value) {
                     atLeastOneFieldChanged = true
-                    this.getResultSet()?.updateObject(it.key, fieldValue)
+                    changedFields[it.key] = fieldValue
                 }
             } ?: logEvent(LoggingKey.native_access_method, "No previous read executed, nothing to update")
             if (atLeastOneFieldChanged) {
-                this.getResultSet()?.updateRow()
+                if (!resultSetUpdatable) {
+                    updateByRrn(changedFields)
+                } else try {
+                    val rs = this.getResultSet()
+                    changedFields.forEach { (column, value) -> rs?.updateObject(column, value) }
+                    rs?.updateRow()
+                } catch (e: SQLException) {
+                    if (!dialect.isReadOnlyCursorError(e)) throw e
+                    resultSetUpdatable = false
+                    updateByRrn(changedFields, e)
+                }
             }
         }.apply {
             logEvent(LoggingKey.native_access_method, "update executed", this)
@@ -322,13 +384,20 @@ class SQLDBFile(
     override fun delete(record: Record): Result {
         lastNativeMethod = NativeMethod.delete
         val telemetrySpan = TelemetrySpan("DELETE Execution")
-        logEvent(
-            LoggingKey.native_access_method,
+        logEvent(LoggingKey.native_access_method) {
             "Executing delete for current record $actualRecord with autocommit=${connection.autoCommit}"
-        )
+        }
         measureTimeMillis {
             if (actualRecord != null) {
-                this.getResultSet()?.deleteRow()
+                if (!resultSetUpdatable) {
+                    deleteByRrn()
+                } else try {
+                    this.getResultSet()?.deleteRow()
+                } catch (e: SQLException) {
+                    if (!dialect.isReadOnlyCursorError(e)) throw e
+                    resultSetUpdatable = false
+                    deleteByRrn(e)
+                }
             } else {
                 logEvent(LoggingKey.native_access_method, "No previous read executed, nothing to delete")
             }
@@ -341,6 +410,42 @@ class SQLDBFile(
         return Result(record)
     }
 
+    private fun currentRrn(cause: SQLException?): Long =
+        actualRecord?.get(RRN_COLUMN)?.trim()?.toLongOrNull()
+            ?: throw cause ?: IllegalStateException("Current record has no RRN, cannot delete/update it on a read-only cursor")
+
+    /** Fallback for a read-only cursor: searched DELETE of the current row, identified by its RRN
+     *  (always projected by the read query when [hasRrnColumn]; otherwise the original error is rethrown). */
+    private fun deleteByRrn(cause: SQLException? = null) {
+        val rrn = currentRrn(cause)
+        val sql = "DELETE FROM \"${fileMetadata.tableName}\" WHERE ${dialect.rrnSelectExpression("\"${fileMetadata.tableName}\"")} = ?" +
+                sessionFilterSql()
+        logEvent(LoggingKey.native_access_method) { "Cursor is read-only, falling back to: $sql with RRN $rrn" }
+        connection.prepareStatement(sql).use {
+            it.setLong(1, rrn)
+            sessionId?.let { sid -> it.setObject(2, sid) }
+            it.executeUpdate()
+        }
+    }
+
+    /** ` AND "__SID" = ?` for a session table (to be bound last), empty otherwise. */
+    private fun sessionFilterSql(): String = if (sessionId == null) "" else " AND \"$SESSION_ID_COLUMN\" = ?"
+
+    /** Same as [deleteByRrn], for UPDATE of the changed columns. */
+    private fun updateByRrn(changedFields: Map<String, String>, cause: SQLException? = null) {
+        val rrn = currentRrn(cause)
+        val table = "\"${fileMetadata.tableName}\""
+        val sql = "UPDATE $table SET " + changedFields.keys.joinToString(", ") { "\"$it\" = ?" } +
+                " WHERE ${dialect.rrnSelectExpression(table)} = ?" + sessionFilterSql()
+        logEvent(LoggingKey.native_access_method) { "Cursor is read-only, falling back to: $sql with RRN $rrn" }
+        connection.prepareStatement(sql).use { ps ->
+            changedFields.values.forEachIndexed { i, v -> ps.setObject(i + 1, v) }
+            ps.setLong(changedFields.size + 1, rrn)
+            sessionId?.let { sid -> ps.setObject(changedFields.size + 2, sid) }
+            ps.executeUpdate()
+        }
+    }
+
     private fun executeQuery(sqlAndValues: Pair<String, List<String>>) {
         executeQuery(sqlAndValues.first, sqlAndValues.second)
     }
@@ -348,8 +453,9 @@ class SQLDBFile(
     private fun executeQuery(sql: String, values: List<String>) {
         eof = false
         rowsInCurrentPage = 0
+        resultSetUpdatable = dialect.isResultSetUpdatable(sql)
         closeResultSet()
-        logEvent(LoggingKey.execute_inquiry, "Preparing statement for query: $sql with bingings: $values")
+        logEvent(LoggingKey.execute_inquiry) { "Preparing statement for query: $sql with bingings: $values" }
         val stm: PreparedStatement
         measureTimeMillis {
             stm = preparedStatements.getOrPut(sql) {
@@ -382,7 +488,7 @@ class SQLDBFile(
                 val canResumeNextPage = adapter.hasPositioning() && actualRecord != null &&
                         pageSize != null && rowsInCurrentPage == pageSize
                 if (canResumeNextPage) {
-                    logEvent(LoggingKey.read_data, "Page of $pageSize rows exhausted, fetching next page")
+                    logEvent(LoggingKey.read_data) { "Page of $pageSize rows exhausted, fetching next page" }
                     executeQuery(adapter.getResumeSqlStatement(actualRecord!!))
                     result = Result(resultSet.toValues())
                 } else {
@@ -393,7 +499,7 @@ class SQLDBFile(
                 }
             }
             else if (adapter.lastReadMatchRecord(result.record)) {
-                logEvent(LoggingKey.read_data, "Record read: ${result.record}")
+                logEvent(LoggingKey.read_data) { "Record read: ${result.record}" }
                 // actualRecord (used by getResumeSqlStatement/lastReadMatchRecord on the *next*
                 // call) must keep RRN_COLUMN - only the Result handed back to the RPG side has it
                 // stripped, so it never leaks into the RPG-visible field set.
@@ -404,7 +510,7 @@ class SQLDBFile(
                 found = true
             } else {
                 rowsInCurrentPage++
-                logEvent(LoggingKey.read_data, "Readed records: ${count}")
+                logEvent(LoggingKey.read_data) { "Readed records: ${count}" }
                 if (exitOnUnmatch) {
                     eof = true
                     found = false
@@ -446,6 +552,18 @@ class SQLDBFile(
 
     private fun getResultSet(): ResultSet? {
         return this.resultSet
+    }
+
+    /**
+     * Forgets the position: the next READ starts from the beginning of the file, as after a CLOSE/OPEN.
+     * Prepared statements are kept, they do not depend on the position.
+     */
+    override fun resetPosition() {
+        closeResultSet()
+        adapter.clear()
+        eof = false
+        actualRecord = null
+        rowsInCurrentPage = 0
     }
 
     override fun close() {
