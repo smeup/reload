@@ -23,6 +23,7 @@ import org.junit.BeforeClass
 import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class SQLReadPreviousTest {
@@ -83,30 +84,41 @@ class SQLReadPreviousTest {
     }
 
     /**
-     * An incoherent call is a REAPE that changes the keys set by the previous
-     * positioning instruction.
+     * READPE with keys different from those of the last positioning is not an error: as on IBM i
+     * (docs/ibmi-proof/RPGPROOF15 in smeuperp) the record reached is compared with the READPE keys, the
+     * read ends in *EOF when they differ.
      */
     @Test
-    fun testUncoherentReadError() {
-        // Wrong mode: make a IT-CAL-CS readpe on a previous IT-LOM-BS pointing
+    fun readPreviousEqualWithKeysDifferentFromPositioningEndsInEof() {
         val dbFile = dbManager.openFile(MUNICIPALITY_TABLE_NAME)
         assertTrue(dbFile.setgt(buildMunicipalityKey("IT", "LOM", "BS")))
         var result = dbFile.readPreviousEqual(buildMunicipalityKey("IT", "LOM", "BS"))
         assertEquals("ZONE", getMunicipalityName(result.record))
-        assertFailsWith<IllegalArgumentException>() {
-            dbFile.readPreviousEqual(buildMunicipalityKey("IT", "CAL", "CS"))
-        }
+        // the previous record is still IT-LOM-BS, not IT-CAL-CS
+        result = dbFile.readPreviousEqual(buildMunicipalityKey("IT", "CAL", "CS"))
+        assertTrue(result.record.isEmpty())
+        assertTrue(dbFile.eof())
 
-        // Right mode: repoint to IT-CAL-CS before change readpe keys from IT-LOM-BS to
-        // IT-CAL-CS
-        assertTrue(dbFile.setgt(buildMunicipalityKey("IT", "LOM", "BS")))
-        result = dbFile.readPreviousEqual(buildMunicipalityKey("IT", "LOM", "BS"))
-        assertEquals("ZONE", getMunicipalityName(result.record))
-
+        // a new positioning restarts the read, as before
         assertTrue(dbFile.setgt(buildMunicipalityKey("IT", "CAL", "CS")))
         result = dbFile.readPreviousEqual(buildMunicipalityKey("IT", "CAL", "CS"))
         assertEquals("ZUMPANO", getMunicipalityName(result.record))
 
+        dbManager.closeFile(MUNICIPALITY_TABLE_NAME)
+    }
+
+    /**
+     * READPE with keys different from those of the last positioning, and matching the record reached, returns
+     * that record.
+     */
+    @Test
+    fun readPreviousEqualWithKeysDifferentFromPositioningReturnsTheMatchingRecord() {
+        val dbFile = dbManager.openFile(MUNICIPALITY_TABLE_NAME)
+        // positioned with 3 keys, read with 4: the record before IT-LOM-BS is IT-LOM-BS-ZONE
+        assertTrue(dbFile.setgt(buildMunicipalityKey("IT", "LOM", "BS")))
+        val result = dbFile.readPreviousEqual(buildMunicipalityKey("IT", "LOM", "BS", "ZONE"))
+        assertEquals("ZONE", getMunicipalityName(result.record))
+        assertFalse(dbFile.eof())
         dbManager.closeFile(MUNICIPALITY_TABLE_NAME)
     }
 

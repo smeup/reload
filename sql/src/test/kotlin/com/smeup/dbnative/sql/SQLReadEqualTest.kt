@@ -25,6 +25,7 @@ import kotlin.test.Test
 import kotlin.test.Ignore
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class SQLReadEqualTest {
@@ -315,30 +316,45 @@ class SQLReadEqualTest {
     }
 
     /**
-     * An incoherent call is a READE that changes the keys set by the previous
-     * positioning instruction.
+     * READE with keys different from those of the last positioning is not an error: as on IBM i
+     * (docs/ibmi-proof/RPGPROOF15 in smeuperp) the record reached is compared with the READE keys, the
+     * read ends in *EOF when they differ.
      */
     @Test
-    fun testUncoherentReadError() {
-        // Wrong mode: make a IT-LOM-BS read on a previous IT-CAL-CS pointing
+    fun readEqualWithKeysDifferentFromPositioningEndsInEof() {
         val dbFile = dbManager.openFile(MUNICIPALITY_TABLE_NAME)
         assertTrue(dbFile.setll(buildMunicipalityKey("IT", "CAL", "CS")))
         var result = dbFile.readEqual(buildMunicipalityKey("IT", "CAL", "CS"))
         assertEquals("ACQUAFORMOSA", getMunicipalityName(result.record))
-        assertFailsWith<IllegalArgumentException>() {
-            dbFile.readEqual(buildMunicipalityKey("IT", "LOM", "BS"))
-        }
+        // the next record is still IT-CAL-CS, not IT-LOM-BS
+        result = dbFile.readEqual(buildMunicipalityKey("IT", "LOM", "BS"))
+        assertTrue(result.record.isEmpty())
+        assertTrue(dbFile.eof())
 
-        // Right mode: repoint to IT-LOM-BS before change read keys from IT-CAL-CS to
-        // IT-LOM-BS
-        assertTrue(dbFile.setll(buildMunicipalityKey("IT", "CAL", "CS")))
-        result = dbFile.readEqual(buildMunicipalityKey("IT", "CAL", "CS"))
-        assertEquals("ACQUAFORMOSA", getMunicipalityName(result.record))
-
+        // a new positioning restarts the read, as before
         assertTrue(dbFile.setll(buildMunicipalityKey("IT", "LOM", "BS")))
         result = dbFile.readEqual(buildMunicipalityKey("IT", "LOM", "BS"))
         assertEquals("ACQUAFREDDA", getMunicipalityName(result.record))
 
+        dbManager.closeFile(MUNICIPALITY_TABLE_NAME)
+    }
+
+    /**
+     * READE with keys different from those of the last positioning, and matching the record reached, returns
+     * that record (RPGPROOF15 T2).
+     */
+    @Test
+    fun readEqualWithKeysDifferentFromPositioningReturnsTheMatchingRecord() {
+        val dbFile = dbManager.openFile(MUNICIPALITY_TABLE_NAME)
+        // positioned with 2 keys, read with 3 (the province of the first IT-LOM record)
+        assertTrue(dbFile.setll(buildMunicipalityKey("IT", "LOM")))
+        val first = dbFile.readEqual(buildMunicipalityKey("IT", "LOM")).record
+        val province = first["PROV"]!!.trim()
+
+        assertTrue(dbFile.setll(buildMunicipalityKey("IT", "LOM")))
+        val result = dbFile.readEqual(buildMunicipalityKey("IT", "LOM", province))
+        assertEquals(getMunicipalityName(first), getMunicipalityName(result.record))
+        assertFalse(dbFile.eof())
         dbManager.closeFile(MUNICIPALITY_TABLE_NAME)
     }
 }
