@@ -246,10 +246,13 @@ class SQLMunicipalityPerfTest {
     }
 
     @Test
-    fun usupportedUncoherentKeys() {
+    fun uncoherentKeysEndInEof() {
         val dbFile = dbManager.openFile(MUNICIPALITY_TABLE_NAME)
         dbFile.setll(buildMunicipalityKey("IT", "LOM", "BS", "ZONE"))
-        assertFails {dbFile.readEqual(buildMunicipalityKey("IT", "LOM", "CO"))}
+        // IBM i compares the record reached with the READE keys: no error, *EOF
+        val result = dbFile.readEqual(buildMunicipalityKey("IT", "LOM", "CO"))
+        assertTrue(result.record.isEmpty())
+        assertTrue(dbFile.eof())
         dbManager.closeFile(MUNICIPALITY_TABLE_NAME)
     }
 

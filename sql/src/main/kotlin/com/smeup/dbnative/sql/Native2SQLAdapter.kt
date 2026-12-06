@@ -304,13 +304,10 @@ class Native2SQL(
         lastChainedKeys = null
         lastChainedRrn = null
         when (method) {
-            ReadMethod.READPE, ReadMethod.READE -> {
-                val coherent = keys?.let { isCoherent(keys) } ?: true
-                //Test to remove on fully supported operations
-                require(coherent) {
-                    "Uncoherent read not yet managed"
-                }
-            }
+            // READE/READPE with keys different from those of the last positioning (SETLL/SETGT) are legal: as on
+            // IBM i the record reached is compared with the READE/READPE keys (lastReadMatchRecord) and the
+            // read ends in *EOF when they differ, it does not fail (docs/ibmi-proof/RPGPROOF15 in smeuperp).
+            ReadMethod.READPE, ReadMethod.READE -> Unit
 
             ReadMethod.READP -> checkPositioning()
             ReadMethod.CHAIN -> {
@@ -358,23 +355,6 @@ class Native2SQL(
         return true
     }
 
-
-    fun isCoherent(newKeys: List<String>): Boolean {
-        //checkPositioning()
-        if (lastPositioningInstruction != null) {
-            return newKeys.isEmpty() ||
-                    if (newKeys.size <= lastPositioningInstruction!!.keys.size &&
-                        newKeys.size <= (lastReadInstruction?.keys?.size ?: newKeys.size)
-                    ) {
-                        newKeys.forEachIndexed() { index, value ->
-                            if (lastPositioningInstruction!!.keys.get(index) != value) {
-                                return false
-                            }
-                        }
-                        return true
-                    } else false
-        } else return true
-    }
 
     private fun getSortOrder(): SortOrder {
         checkInstructions()
@@ -603,7 +583,6 @@ fun main() {
     var metadata = FileMetadata("test", "rld_comuni", fields, fieldsKeys)
     val adapter = Native2SQL(metadata).apply {
         setPositioning(PositioningMethod.SETLL, listOf("Lombardia", "Brescia", "Erbusco"))
-        println(isCoherent(listOf("Lombardia", "Brescia", "Erbusco")))
         setRead(ReadMethod.READE, listOf("Lombardia", "Brescia", "Erbusco"))
     }
     adapter.getSQLStatement().let {
