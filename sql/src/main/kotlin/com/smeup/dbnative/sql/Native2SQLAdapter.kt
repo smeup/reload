@@ -378,6 +378,19 @@ class Native2SQL(
         }
     }
 
+    /**
+     * ` ORDER BY` of the CHAIN statement when it is capped to one row ([getSQLStatement]): the key fields
+     * not given by the CHAIN ([givenKeys] is how many are, in file order), then the RRN for exact
+     * duplicates, so the single row is the one IBM i returns. Empty when nothing can order it: an
+     * unkeyed file (RRN mode: the RRN is unique), or a full-key CHAIN on a table without the RRN column.
+     */
+    private fun chainOrderBy(givenKeys: Int): String {
+        if (rrnMode) return ""
+        val order = effectiveKeys.drop(givenKeys).map { "\"$it\" ASC" } +
+                listOfNotNull("\"$RRN_COLUMN\" ASC".takeIf { hasRrnColumn })
+        return if (order.isEmpty()) "" else order.joinToString(prefix = " ORDER BY ", separator = ", ")
+    }
+
     private fun getSQLOrderByClause(): String {
         val sortOrder = getSortOrder()
         return effectiveKeys.indices.joinToString(
@@ -483,16 +496,24 @@ class Native2SQL(
             ReadMethod.CHAIN -> {
                 checkReadKeys()
                 val n = lastReadInstruction!!.keys.size
-                return Pair(
-                    getSQL(
-                        outerColumns(),
-                        (0 until n).map { keyExpr(it) },
-                        (0 until n).map { placeholderFor(it) },
-                        Comparison.EQ,
-                        quotedTableName(),
-                        sessionPredicate
-                    ), withSessionParam(lastReadInstruction!!.keys)
+                var sql = getSQL(
+                    outerColumns(),
+                    (0 until n).map { keyExpr(it) },
+                    (0 until n).map { placeholderFor(it) },
+                    Comparison.EQ,
+                    quotedTableName(),
+                    sessionPredicate
                 )
+                // CHAIN uses only the first record of the result: without a cap PostgreSQL ships every row
+                // sharing the key (thousands per call for a low-selectivity key). The cap needs an order, or
+                // it could return a different duplicate than IBM i: the first record in KEY order (the key
+                // fields not given by a partial-key CHAIN, in file order) and, among exact duplicates, the
+                // first arrived (RRN). Opt-in per dialect ([SQLDialect.capsChainToOneRow]): the others keep
+                // the uncapped statement.
+                if (dialect.capsChainToOneRow()) {
+                    sql += chainOrderBy(n) + " FETCH FIRST 1 ROWS ONLY"
+                }
+                return Pair(sql, withSessionParam(lastReadInstruction!!.keys))
             }
 
             ReadMethod.READ -> {

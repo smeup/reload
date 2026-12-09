@@ -91,6 +91,14 @@ interface SQLDialect {
     fun isResultSetUpdatable(sql: String): Boolean = true
 
     /**
+     * Whether `CHAIN` may be capped to the one row it uses (`ORDER BY ... FETCH FIRST 1 ROWS ONLY`, see
+     * [Native2SQL.getSQLStatement]). Opt-in: the cursor of a CHAIN is the one later modified by
+     * `update`/`delete`, and on some engines (HSQLDB) an `ORDER BY`/`FETCH FIRST` query is not
+     * updatable. Worth it where the driver ships every row sharing the key (PostgreSQL). Default: false.
+     */
+    fun capsChainToOneRow(): Boolean = false
+
+    /**
      * Called once, right after a new physical [Connection] is obtained (opened or borrowed
      * from a pool), before any query runs. Allows dialects to apply connection-scoped setup
      * for the whole lifetime of this connection (e.g. session timeouts, autoCommit mode).
@@ -262,6 +270,13 @@ class PostgreSQLDialect(pageSize: Int? = null) : SQLDialect {
     // the row is still addressable by RRN, which is how RPG identifies the record to delete/update.
     // SQLDBFile then falls back to a searched DELETE/UPDATE by __RNN (and rethrows if no RRN is known).
     override fun isReadOnlyCursorError(e: SQLException): Boolean = e.sqlState == "24000"
+
+    // pgjdbc ships every row sharing the key when no fetch size is set (and reload sets none), so an
+    // uncapped CHAIN on a low-selectivity key transfers thousands of rows to use one. The positioned
+    // update/delete on that cursor are not affected: pgjdbc builds its own UPDATE/DELETE by key, and
+    // when it has no eligible key the searched fallback by __RNN above applies. Follows the paging
+    // switch: pageSize = 0 keeps the uncapped statement, as for %EQUAL.
+    override fun capsChainToOneRow(): Boolean = pageSize != null
 
     // __RNN is a real bigint column, and reload's whole binding pipeline sends every parameter as
     // a string (see rrnParameterPlaceholder's kdoc) - without this cast PostgreSQL rejects the
