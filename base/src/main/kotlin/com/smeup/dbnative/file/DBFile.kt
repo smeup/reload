@@ -57,6 +57,17 @@ interface DBFile: AutoCloseable {
     // Write functions
     fun write(record: Record): Result
 
+    /**
+     * Same as [write], but the caller declares that it does not need the outcome of this write before its next
+     * operation on any file (for instance an RPG WRITE with no error indicator): an implementation MAY then keep the
+     * record and send it later, together with other deferred ones (e.g. as a JDBC batch). A deferred record is always
+     * sent before any read, positioning, update or delete on any file of the same connection, before [close], and
+     * when the connection is closed, so what is read afterwards is what a plain [write] would have produced. An error
+     * of a deferred write is reported by the operation that triggers the sending, not by this call.
+     * Default: not deferred, i.e. exactly [write].
+     */
+    fun write(record: Record, deferrable: Boolean): Result = write(record)
+
     // Update functions
     fun update(record: Record): Result
 

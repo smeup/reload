@@ -37,7 +37,9 @@ class SQLDBFile(
     override var name: String, override var fileMetadata: FileMetadata,
     var connection: Connection,
     override var logger: Logger? = null,
-    private val dialect: SQLDialect = DefaultSQLDialect()
+    private val dialect: SQLDialect = DefaultSQLDialect(),
+    /** Deferred writes of the connection this file belongs to, shared by all its files, see [write]. */
+    private val pendingWrites: PendingWrites = PendingWrites()
 ) : DBFile {
 
     private var preparedStatements: MutableMap<String, PreparedStatement> = mutableMapOf()
@@ -108,10 +110,12 @@ class SQLDBFile(
 
 
     override fun setll(key: String): Boolean {
+        flushPendingWrites()
         return setll(mutableListOf(key))
     }
 
     override fun setll(keys: List<String>): Boolean {
+        flushPendingWrites()
         lastNativeMethod = NativeMethod.setll
         logEvent(LoggingKey.native_access_method) { "Executing setll on keys $keys" }
 
@@ -120,10 +124,12 @@ class SQLDBFile(
     }
 
     override fun setgt(key: String): Boolean {
+        flushPendingWrites()
         return setgt(mutableListOf(key))
     }
 
     override fun setgt(keys: List<String>): Boolean {
+        flushPendingWrites()
         lastNativeMethod = NativeMethod.setgt
         logEvent(LoggingKey.native_access_method) { "Executing setgt on keys $keys" }
 
@@ -132,10 +138,12 @@ class SQLDBFile(
     }
 
     override fun chain(key: String): Result {
+        flushPendingWrites()
         return chain(mutableListOf(key))
     }
 
     override fun chain(keys: List<String>): Result {
+        flushPendingWrites()
         val telemetrySpan = TelemetrySpan("CHAIN Execution")
         lastNativeMethod = NativeMethod.chain
         logEvent(LoggingKey.native_access_method) { "Executing chain on keys $keys" }
@@ -167,6 +175,7 @@ class SQLDBFile(
     }
 
     override fun read(): Result {
+        flushPendingWrites()
         val telemetrySpan = TelemetrySpan("READ Execution")
         lastNativeMethod = NativeMethod.read
         logEvent(LoggingKey.native_access_method, "Executing read")
@@ -192,6 +201,7 @@ class SQLDBFile(
     }
 
     override fun readPrevious(): Result {
+        flushPendingWrites()
         val telemetrySpan = TelemetrySpan("READP Execution")
         lastNativeMethod = NativeMethod.readPrevious
         logEvent(LoggingKey.native_access_method, "Executing readPrevious")
@@ -217,6 +227,7 @@ class SQLDBFile(
     }
 
     override fun readEqual(): Result {
+        flushPendingWrites()
         val telemetrySpan = TelemetrySpan("READE Execution")
         var result = Result()
         try {
@@ -229,10 +240,12 @@ class SQLDBFile(
     }
 
     override fun readEqual(key: String): Result {
+        flushPendingWrites()
         return readEqual(mutableListOf(key))
     }
 
     override fun readEqual(keys: List<String>): Result {
+        flushPendingWrites()
         lastNativeMethod = NativeMethod.readEqual
         logEvent(LoggingKey.native_access_method) { "Executing readEqual on keys $keys" }
         val read: Result
@@ -257,14 +270,17 @@ class SQLDBFile(
 
 
     override fun readPreviousEqual(): Result {
+        flushPendingWrites()
         return readPreviousEqual(adapter.getLastKeys())
     }
 
     override fun readPreviousEqual(key: String): Result {
+        flushPendingWrites()
         return readPreviousEqual(mutableListOf(key))
     }
 
     override fun readPreviousEqual(keys: List<String>): Result {
+        flushPendingWrites()
         lastNativeMethod = NativeMethod.readPreviousEqual
         val telemetrySpan = TelemetrySpan("READPE Execution")
         logEvent(LoggingKey.native_access_method) { "Executing readPreviousEqual on keys $keys" }
@@ -289,7 +305,19 @@ class SQLDBFile(
         return read
     }
 
+    private fun flushPendingWrites() = pendingWrites.flush(connection)
+
+    override fun write(record: Record, deferrable: Boolean): Result {
+        if (!deferrable || !pendingWrites.enabled) return write(record)
+        // a session table row is always stamped with the id of the current session, whatever the caller sent
+        val toInsert = sessionId?.let { sid -> record.duplicate().also { it[SESSION_ID_COLUMN] = sid } } ?: record
+        pendingWrites.add(fileMetadata.tableName.insertSQL(toInsert), toInsert.values.toList())
+        if (pendingWrites.isFull()) flushPendingWrites()
+        return Result(record)
+    }
+
     override fun write(record: Record): Result {
+        flushPendingWrites()
         lastNativeMethod = NativeMethod.write
         val telemetrySpan = TelemetrySpan("WRITE Execution")
         logEvent(LoggingKey.native_access_method) {
@@ -315,6 +343,7 @@ class SQLDBFile(
 
     /*
     override fun update(record: Record): Result {
+        flushPendingWrites()
         lastNativeMethod = NativeMethod.update
         logEvent(LoggingKey.native_access_method, "Executing write for record $record: with autocommit=${connection.autoCommit}")
         measureTimeMillis {
@@ -333,6 +362,7 @@ class SQLDBFile(
     */
 
     override fun update(record: Record): Result {
+        flushPendingWrites()
         require(getResultSet() != null) {
             "Positioning required before update "
         }
@@ -382,6 +412,7 @@ class SQLDBFile(
 
 
     override fun delete(record: Record): Result {
+        flushPendingWrites()
         lastNativeMethod = NativeMethod.delete
         val telemetrySpan = TelemetrySpan("DELETE Execution")
         logEvent(LoggingKey.native_access_method) {
@@ -567,6 +598,7 @@ class SQLDBFile(
     }
 
     override fun close() {
+        flushPendingWrites()
         closeResultSet()
         preparedStatements.values.forEach { it.close() }
     }

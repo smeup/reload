@@ -45,6 +45,9 @@ open class SQLDBMManager(override val connectionConfig: ConnectionConfig) : DBMa
 
     protected val openedFiles = mutableListOf<SQLDBFile>()
 
+    /** Writes deferred by the files of this connection, see [com.smeup.dbnative.file.DBFile.write]. */
+    private val pendingWrites = PendingWrites(connectionConfig.properties["reload.write.batchSize"]?.toIntOrNull() ?: PendingWrites.DEFAULT_BATCH_SIZE)
+
     open val connection: Connection by lazy {
         logger?.logEvent(LoggingKey.connection, "Opening SQL connection on url ${connectionConfig.url}")
         val conn: Connection
@@ -79,6 +82,7 @@ open class SQLDBMManager(override val connectionConfig: ConnectionConfig) : DBMa
     override fun abort() = finishConnection(commit = false)
 
     private fun finishConnection(commit: Boolean) {
+        if (!commit) pendingWrites.clear()
         openedFiles.forEach { it.close() }
         openedFiles.clear()
         dialect.onConnectionClosing(connection, commit)
@@ -95,7 +99,7 @@ open class SQLDBMManager(override val connectionConfig: ConnectionConfig) : DBMa
     override fun openFile(name: String, metadata: FileMetadata): SQLDBFile = newFile(name, metadata.copyForOpen(name))
 
     private fun newFile(name: String, metadata: FileMetadata) =
-        SQLDBFile(name = name, fileMetadata = metadata, connection = connection, logger, dialect)
+        SQLDBFile(name = name, fileMetadata = metadata, connection = connection, logger, dialect, pendingWrites)
             .also { openedFiles.add(it) }
 
     override fun closeFile(name: String) {
