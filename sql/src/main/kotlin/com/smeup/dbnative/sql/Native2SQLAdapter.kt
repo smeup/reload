@@ -434,8 +434,9 @@ class Native2SQL(
         var sql = allConditions.joinToString(" UNION ") { (where, _) ->
             "SELECT $columns FROM $tableName WHERE ${restrictedToSession(where)}"
         } + " ${getSQLOrderByClause()}"
-        if (tieBreakRrn != null) {
-            // duplicates of the chained key are read in RRN order (arrival order)
+        if (tieBreakRrn != null || pagedByRrn) {
+            // duplicates of a key are read in RRN order (arrival order): needed by the chain continuation and by the
+            // page resume, which both continue after a row by RRN
             sql += ", \"$RRN_COLUMN\" ${getSortOrder().symbol}"
         }
         dialect.pageSize()?.let { sql += " FETCH FIRST $it ROWS ONLY" }
@@ -447,6 +448,9 @@ class Native2SQL(
      * transparent page resume) is the active read path, as opposed to CHAIN or an un-positioned
      * full-table READ, neither of which go through [buildDialectPositioningSQL].
      */
+    /** Capped positioning queries of a keyed file with `__RNN` are ordered by key and RRN, see [getResumeSqlStatement]. */
+    private val pagedByRrn: Boolean get() = !rrnMode && hasRrnColumn && dialect.pageSize() != null
+
     fun hasPositioning(): Boolean = lastPositioningInstruction != null
 
     fun pageSize(): Int? = dialect.pageSize()
@@ -464,7 +468,10 @@ class Native2SQL(
         val resumeMethod = if (forward) PositioningMethod.SETGT else PositioningMethod.SETLL
         val resumeKeys = effectiveKeys.map { lastRecord[it].orEmpty() }
         lastPositioningInstruction = PositioningInstruction(resumeMethod, resumeKeys)
-        continuationRrn = null
+        // the page may have ended in the middle of the rows that share the key of the last one: the rows of that key
+        // that follow it (precede it, backward) by RRN are still to be read, so the resume goes on after its RRN and
+        // not after its key (file without __RNN: not possible, the resume stays strictly after the key)
+        continuationRrn = if (pagedByRrn) lastRecord[RRN_COLUMN]?.trim()?.takeIf { it.isNotEmpty() } else null
         return buildDialectPositioningSQL(outerColumns(), quotedTableName(), forward)
     }
 
