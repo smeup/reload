@@ -44,6 +44,10 @@ class ReadInstruction(var method: ReadMethod, var keys: List<String>) {
  *  into [com.smeup.dbnative.file.Result.rrn] instead. */
 internal const val RRN_COLUMN = "RRN__"
 
+/** First page after a positioning and growth factor of the following pages, see Native2SQL.nextPageLimit. */
+internal const val INITIAL_PAGE_SIZE = 2
+internal const val PAGE_GROWTH = 4
+
 /** Name of the column that makes a table a *session table*: it holds the id of the session that owns
  *  each row (see `ConnectionProvider.currentSessionIdOrNull`). Like `__RNN` it is a convention column
  *  that is not part of the RPG-visible [FileMetadata.fields]: reload fills it on WRITE and restricts
@@ -391,8 +395,7 @@ class Native2SQL(
         return if (order.isEmpty()) "" else order.joinToString(prefix = " ORDER BY ", separator = ", ")
     }
 
-    private fun getSQLOrderByClause(): String {
-        val sortOrder = getSortOrder()
+    private fun getSQLOrderByClause(sortOrder: SortOrder = getSortOrder()): String {
         return effectiveKeys.indices.joinToString(
             prefix = "ORDER BY ",
             separator = ", "
@@ -422,8 +425,14 @@ class Native2SQL(
         return Pair(where, buildReplacements(keys) + rrn)
     }
 
-    private fun buildDialectPositioningSQL(columns: String, tableName: String, forward: Boolean): Pair<String, List<String>> {
+    private fun buildDialectPositioningSQL(
+        columns: String,
+        tableName: String,
+        forward: Boolean,
+        resume: Boolean = false
+    ): Pair<String, List<String>> {
         val inst = lastPositioningInstruction!!
+        val sortOrder = if (forward) SortOrder.ASCEDING else SortOrder.DESCENDING
         val conditions = directRrnExpr()?.let { expr ->
             buildRrnDirectPositioningConditions(expr, inst.keys[0], inst.method, forward)
         } ?: dialect.buildPositioningConditions(
@@ -433,12 +442,14 @@ class Native2SQL(
         val allConditions = if (tieBreakRrn == null) conditions else conditions + sameKeyByRrn(inst.keys, tieBreakRrn, forward)
         var sql = allConditions.joinToString(" UNION ") { (where, _) ->
             "SELECT $columns FROM $tableName WHERE ${restrictedToSession(where)}"
-        } + " ${getSQLOrderByClause()}"
-        if (tieBreakRrn != null) {
-            // duplicates of the chained key are read in RRN order (arrival order)
-            sql += ", \"$RRN_COLUMN\" ${getSortOrder().symbol}"
+        } + " ${getSQLOrderByClause(sortOrder)}"
+        if (tieBreakRrn != null || (adaptivePaging && dialect.pageSize() != null)) {
+            // duplicates of a key are read in RRN order (arrival order): needed by the chain continuation and by the
+            // page resume, which both continue after a row by RRN
+            sql += ", \"$RRN_COLUMN\" ${sortOrder.symbol}"
         }
-        dialect.pageSize()?.let { sql += " FETCH FIRST $it ROWS ONLY" }
+        pageLimit = nextPageLimit(resume)
+        pageLimit?.let { sql += " FETCH FIRST $it ROWS ONLY" }
         return Pair(sql, allConditions.flatMap { withSessionParam(it.second) })
     }
 
@@ -447,9 +458,58 @@ class Native2SQL(
      * transparent page resume) is the active read path, as opposed to CHAIN or an un-positioned
      * full-table READ, neither of which go through [buildDialectPositioningSQL].
      */
+    /**
+     * SQL of a SETLL that has to tell whether its key exists (EQ indicator) and is followed, in all likelihood, by a
+     * forward read: the query is the one that read would run (positioning, first small page), so the answer comes
+     * from its first row and the read can reuse the result instead of asking the database the same thing again.
+     * Null when it does not apply (not a SETLL waiting for its read, unkeyed file, no `__RNN`, uncapped dialect):
+     * the caller then uses [getReadSqlStatement].
+     */
+    fun getSetllProbeSqlStatement(): Pair<String, List<String>>? {
+        val inst = lastPositioningInstruction ?: return null
+        if (inst.method != PositioningMethod.SETLL || lastReadInstruction != null) return null
+        if (!adaptivePaging || dialect.pageSize() == null) return null
+        return buildDialectPositioningSQL(outerColumns(), quotedTableName(), forward = true)
+    }
+
+    /** Whether [record] has the keys of the last SETLL: the same comparison READE makes on the records it reads. */
+    fun setllKeysMatch(record: Record): Boolean =
+        lastPositioningInstruction!!.keys.withIndex().all { (index, value) ->
+            record[effectiveKeys[index]]?.trim() == value.trim()
+        }
+
     fun hasPositioning(): Boolean = lastPositioningInstruction != null
 
-    fun pageSize(): Int? = dialect.pageSize()
+    /** Row cap of the positioning query built last (null: uncapped); see [nextPageLimit]. */
+    private var pageLimit: Int? = null
+
+    /**
+     * Row cap of the positioning query that was executed last: a page is exhausted when it has returned exactly
+     * this many rows.
+     */
+    fun pageSize(): Int? = pageLimit
+
+    /**
+     * Adaptive paging. A positioning is very often followed by a single read (SETLL + READE, CHAIN-like access
+     * in a loop), and fetching a whole [SQLDialect.pageSize] page for one row costs the server and the driver
+     * ~100 rows each time. The first page after a positioning is therefore small ([INITIAL_PAGE_SIZE]) and each
+     * transparent resume multiplies the cap by [PAGE_GROWTH] up to [SQLDialect.pageSize], so long scans reach the
+     * full page after a few queries.
+     */
+    private fun nextPageLimit(resume: Boolean): Int? {
+        val max = dialect.pageSize() ?: return null
+        if (!adaptivePaging) return max
+        val previous = pageLimit
+        return if (resume && previous != null) minOf(max, previous * PAGE_GROWTH) else minOf(max, INITIAL_PAGE_SIZE)
+    }
+
+    /**
+     * Small first pages are exact only when the rows of a key can be told apart by RRN: a page boundary may fall in
+     * the middle of the duplicates of a key, and the resume must continue after the last row read, not after its
+     * key (see [getResumeSqlStatement]). So it applies to keyed files with `__RNN`, whose positioning queries are
+     * ordered by key and RRN (as IBM i reads duplicates, in arrival order); any other file keeps the fixed page.
+     */
+    private val adaptivePaging: Boolean get() = !rrnMode && hasRrnColumn
 
     /**
      * Builds the SQL to continue a positioning-based scan once its current page (capped by
@@ -464,8 +524,10 @@ class Native2SQL(
         val resumeMethod = if (forward) PositioningMethod.SETGT else PositioningMethod.SETLL
         val resumeKeys = effectiveKeys.map { lastRecord[it].orEmpty() }
         lastPositioningInstruction = PositioningInstruction(resumeMethod, resumeKeys)
-        continuationRrn = null
-        return buildDialectPositioningSQL(outerColumns(), quotedTableName(), forward)
+        // rows with the same key as the last one, after it by RRN, are still to be read (adaptive paging only: the
+        // fixed page of the other files keeps resuming strictly after the key)
+        continuationRrn = if (adaptivePaging) lastRecord[RRN_COLUMN]?.trim()?.takeIf { it.isNotEmpty() } else null
+        return buildDialectPositioningSQL(outerColumns(), quotedTableName(), forward, resume = true)
     }
 
     /**

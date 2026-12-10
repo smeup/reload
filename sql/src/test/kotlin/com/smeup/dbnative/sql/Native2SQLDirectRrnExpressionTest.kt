@@ -266,4 +266,47 @@ class Native2SQLDirectRrnExpressionTest {
             adapter.setPositioning(PositioningMethod.SETLL, listOf("5"))
         }
     }
+
+    @Test
+    fun keyedPostgresPagesGrowFromASmallFirstPageAndResumeAfterTheLastRowByRrn() {
+        val adapter = keyedAdapterFor(PostgreSQLDialect())
+        adapter.setPositioning(PositioningMethod.SETLL, listOf("5"))
+        adapter.setRead(ReadMethod.READE, listOf("5"))
+        val (sql, _) = adapter.getSQLStatement()
+        // first page: small, ordered by key and RRN (duplicates in arrival order, as on IBM i)
+        assertTrue(sql.endsWith("ORDER BY \"CODE\" ASC, \"RRN__\" ASC FETCH FIRST $INITIAL_PAGE_SIZE ROWS ONLY"), "was: $sql")
+        assertEquals(INITIAL_PAGE_SIZE, adapter.pageSize())
+
+        val lastRow = Record(RecordField("CODE", "5"), RecordField("DESCR", "d"), RecordField("RRN__", "42"))
+        val (resumeSql, resumeParams) = adapter.getResumeSqlStatement(lastRow)
+        // next page: bigger, strictly after the key OR same key after the last row's RRN (no duplicate is skipped)
+        assertEquals(INITIAL_PAGE_SIZE * PAGE_GROWTH, adapter.pageSize())
+        assertTrue(resumeSql.endsWith("FETCH FIRST ${INITIAL_PAGE_SIZE * PAGE_GROWTH} ROWS ONLY"), "was: $resumeSql")
+        assertTrue(resumeSql.contains("UNION"), "was: $resumeSql")
+        assertTrue(resumeSql.contains("\"CODE\" = ?"), "was: $resumeSql")
+        assertTrue(resumeParams.contains("42"), "was: $resumeParams")
+    }
+
+    @Test
+    fun keyedPostgresPageNeverExceedsTheDialectPageSize() {
+        val adapter = keyedAdapterFor(PostgreSQLDialect(pageSize = 10))
+        adapter.setPositioning(PositioningMethod.SETLL, listOf("5"))
+        adapter.setRead(ReadMethod.READE, listOf("5"))
+        adapter.getSQLStatement()
+        val lastRow = Record(RecordField("CODE", "5"), RecordField("DESCR", "d"), RecordField("RRN__", "42"))
+        adapter.getResumeSqlStatement(lastRow)
+        adapter.getResumeSqlStatement(lastRow)
+        adapter.getResumeSqlStatement(lastRow)
+        assertEquals(10, adapter.pageSize())
+    }
+
+    @Test
+    fun filesWithoutRrnKeepTheFixedPage() {
+        val adapter = Native2SQL(keyedMetadata, PostgreSQLDialect(), hasRrnColumn = false)
+        adapter.setPositioning(PositioningMethod.SETLL, listOf("5"))
+        adapter.setRead(ReadMethod.READE, listOf("5"))
+        val (sql, _) = adapter.getSQLStatement()
+        assertTrue(sql.endsWith("FETCH FIRST 100 ROWS ONLY"), "was: $sql")
+        assertFalse(sql.contains("RRN__\" ASC"), "was: $sql")
+    }
 }

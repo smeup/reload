@@ -98,6 +98,25 @@ class SQLDBFile(
     private var eof: Boolean = false
     private var rowsInCurrentPage: Int = 0
 
+    /**
+     * A SETLL with EQ indicator ([equal]) runs the positioning query of the read that follows and takes its first row
+     * ([prefetched]) to answer the indicator. While [setllPrefetch] is set, [resultSet] is that query, positioned
+     * after [prefetched]: a forward read reuses it instead of running the same query again. Anything else that touches
+     * the file (a new positioning, CHAIN, a backward read, WRITE/UPDATE/DELETE, close) drops it.
+     */
+    private var setllPrefetch: Boolean = false
+    private var prefetched: Record? = null
+
+    /** True (once) when the read being started can use the result left by [equal]. */
+    private fun takeSetllPrefetch(forward: Boolean): Boolean {
+        val reusable = setllPrefetch && forward
+        setllPrefetch = false
+        if (!reusable) prefetched = null
+        return reusable
+    }
+
+    private fun nextValues(): Record = prefetched?.also { prefetched = null } ?: resultSet.toValues()
+
     private fun logEvent(loggingKey: LoggingKey, message: String, elapsedTime: Long? = null) =
         logger?.logEvent(loggingKey, message, elapsedTime, lastNativeMethod, fileMetadata.name)
 
@@ -113,6 +132,8 @@ class SQLDBFile(
 
     override fun setll(keys: List<String>): Boolean {
         lastNativeMethod = NativeMethod.setll
+        setllPrefetch = false
+        prefetched = null
         logEvent(LoggingKey.native_access_method) { "Executing setll on keys $keys" }
 
         adapter.setPositioning(PositioningMethod.SETLL, keys)
@@ -125,6 +146,8 @@ class SQLDBFile(
 
     override fun setgt(keys: List<String>): Boolean {
         lastNativeMethod = NativeMethod.setgt
+        setllPrefetch = false
+        prefetched = null
         logEvent(LoggingKey.native_access_method) { "Executing setgt on keys $keys" }
 
         adapter.setPositioning(PositioningMethod.SETGT, keys)
@@ -138,6 +161,7 @@ class SQLDBFile(
     override fun chain(keys: List<String>): Result {
         val telemetrySpan = TelemetrySpan("CHAIN Execution")
         lastNativeMethod = NativeMethod.chain
+        takeSetllPrefetch(false)
         logEvent(LoggingKey.native_access_method) { "Executing chain on keys $keys" }
         val recordBeforeChain = actualRecord
         adapter.setRead(ReadMethod.CHAIN, keys)
@@ -172,8 +196,9 @@ class SQLDBFile(
         logEvent(LoggingKey.native_access_method, "Executing read")
         val read: Result
         var queryError = false
+        val reuse = takeSetllPrefetch(true)
         measureTimeMillis {
-            if (adapter.setRead(ReadMethod.READ)) {
+            if (adapter.setRead(ReadMethod.READ) && !reuse) {
                 try {
                     executeQuery(adapter.getSQLStatement())
                 } catch (e: Exception) {
@@ -195,6 +220,7 @@ class SQLDBFile(
         val telemetrySpan = TelemetrySpan("READP Execution")
         lastNativeMethod = NativeMethod.readPrevious
         logEvent(LoggingKey.native_access_method, "Executing readPrevious")
+        takeSetllPrefetch(false)
         val read: Result
         var queryError = false
         measureTimeMillis {
@@ -237,8 +263,9 @@ class SQLDBFile(
         logEvent(LoggingKey.native_access_method) { "Executing readEqual on keys $keys" }
         val read: Result
         var queryError = false
+        val reuse = takeSetllPrefetch(true)
         measureTimeMillis {
-            if (adapter.setRead(ReadMethod.READE, keys)) {
+            if (adapter.setRead(ReadMethod.READE, keys) && !reuse) {
                 try {
                     executeQuery(adapter.getSQLStatement())
                 } catch (e: Exception) {
@@ -267,6 +294,7 @@ class SQLDBFile(
     override fun readPreviousEqual(keys: List<String>): Result {
         lastNativeMethod = NativeMethod.readPreviousEqual
         val telemetrySpan = TelemetrySpan("READPE Execution")
+        takeSetllPrefetch(false)
         logEvent(LoggingKey.native_access_method) { "Executing readPreviousEqual on keys $keys" }
         val read: Result
         var queryError = false
@@ -290,6 +318,7 @@ class SQLDBFile(
     }
 
     override fun write(record: Record): Result {
+        takeSetllPrefetch(false)
         lastNativeMethod = NativeMethod.write
         val telemetrySpan = TelemetrySpan("WRITE Execution")
         logEvent(LoggingKey.native_access_method) {
@@ -315,6 +344,7 @@ class SQLDBFile(
 
     /*
     override fun update(record: Record): Result {
+        takeSetllPrefetch(false)
         lastNativeMethod = NativeMethod.update
         logEvent(LoggingKey.native_access_method, "Executing write for record $record: with autocommit=${connection.autoCommit}")
         measureTimeMillis {
@@ -333,6 +363,7 @@ class SQLDBFile(
     */
 
     override fun update(record: Record): Result {
+        takeSetllPrefetch(false)
         require(getResultSet() != null) {
             "Positioning required before update "
         }
@@ -382,6 +413,7 @@ class SQLDBFile(
 
 
     override fun delete(record: Record): Result {
+        takeSetllPrefetch(false)
         lastNativeMethod = NativeMethod.delete
         val telemetrySpan = TelemetrySpan("DELETE Execution")
         logEvent(LoggingKey.native_access_method) {
@@ -451,6 +483,8 @@ class SQLDBFile(
     }
 
     private fun executeQuery(sql: String, values: List<String>) {
+        setllPrefetch = false
+        prefetched = null
         eof = false
         rowsInCurrentPage = 0
         resultSetUpdatable = dialect.isResultSetUpdatable(sql)
@@ -479,7 +513,7 @@ class SQLDBFile(
 
     private fun readNextFromResultSet(exitOnUnmatch: Boolean): Result {
         var found = false
-        var result = Result(resultSet.toValues())
+        var result = Result(nextValues())
         var count = 0
         while (!found && !eof) {
             count++
@@ -525,6 +559,8 @@ class SQLDBFile(
     }
 
     private fun closeResultSet() {
+        setllPrefetch = false
+        prefetched = null
         resultSet.closeIfOpen()
         resultSet = null
     }
@@ -538,8 +574,18 @@ class SQLDBFile(
         val result: Boolean
         if (adapter.isLastOperationSet()) {
             measureTimeMillis {
-                executeQuery(adapter.getReadSqlStatement())
-                result = resultSet?.next() ?: false
+                val probe = adapter.getSetllProbeSqlStatement()
+                if (probe != null) {
+                    // the query of the read that follows: its first row answers the indicator and is kept for the read
+                    executeQuery(probe)
+                    val first = resultSet.toValues()
+                    prefetched = first
+                    setllPrefetch = true
+                    result = first.isNotEmpty() && adapter.setllKeysMatch(first)
+                } else {
+                    executeQuery(adapter.getReadSqlStatement())
+                    result = resultSet?.next() ?: false
+                }
             }.apply {
                 logEvent(LoggingKey.read_data, "Record for equal read", this)
             }
