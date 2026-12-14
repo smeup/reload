@@ -235,16 +235,63 @@ class Native2SQLDirectRrnExpressionTest {
     }
 
     @Test
-    fun keyedPlainReadStaysUnorderedRegardlessOfRrnColumn() {
-        // A keyed file's plain READ never had an ordering guarantee, before or after this
-        // feature - only RRN mode (unkeyed) gets the ORDER BY, since only RRN mode has a
-        // well-defined "arrival sequence" to preserve.
+    fun keyedPlainReadOrdersByKeyThenRrn() {
+        // A keyed file's plain READ (no positioning before it) returns the records in key order
+        // as on IBM i, and the duplicates of a key in arrival order (RRN), like positioned reads;
+        // capped by the page size like a positioned read, so PostgreSQL can walk the key index.
         val adapter = keyedAdapterFor(PostgreSQLDialect())
         adapter.setRead(ReadMethod.READ)
         val (sql, params) = adapter.getSQLStatement()
 
         assertEquals(emptyList(), params)
-        assertFalse(sql.contains("ORDER BY"), "was: $sql")
+        assertEquals(
+            "SELECT \"CODE\", \"DESCR\", \"KEYED_TABLE\".\"__RNN\" AS \"RRN__\" FROM \"KEYED_TABLE\" ORDER BY \"CODE\" ASC, \"RRN__\" ASC FETCH FIRST 100 ROWS ONLY",
+            sql
+        )
+    }
+
+    @Test
+    fun keyedPlainReadOrdersByKeyOnlyWhenRrnColumnMissing() {
+        val adapter = Native2SQL(keyedMetadata, DefaultSQLDialect(), hasRrnColumn = false)
+        adapter.setRead(ReadMethod.READ)
+        val (sql, _) = adapter.getSQLStatement()
+
+        assertEquals("SELECT \"CODE\", \"DESCR\" FROM \"KEYED_TABLE\" ORDER BY \"CODE\" ASC FETCH FIRST 100 ROWS ONLY", sql)
+    }
+
+    @Test
+    fun postgresKeyedPlainReadResumesPastKeyAndRrnByRowValue() {
+        // The next page of a keyed plain READ (ten times bigger) goes on after the last record by key and RRN in one
+        // row-value comparison: PostgreSQL walks the key index instead of evaluating and sorting
+        // the whole key range under a UNION.
+        val metadata = FileMetadata("KEYED2", "KEYED2_TABLE", listOf(Field("K1"), Field("K2"), Field("DESCR")), listOf("K1", "K2"))
+        val adapter = Native2SQL(metadata, PostgreSQLDialect())
+        adapter.setRead(ReadMethod.READ)
+        adapter.getSQLStatement()
+        assertTrue(adapter.isPaged())
+        val last = Record(RecordField("K1", "A"), RecordField("K2", "7"), RecordField("DESCR", "x"), RecordField("RRN__", "42"))
+        val (sql, params) = adapter.getResumeSqlStatement(last)
+
+        assertEquals(
+            "SELECT \"K1\", \"K2\", \"DESCR\", \"KEYED2_TABLE\".\"__RNN\" AS \"RRN__\" FROM \"KEYED2_TABLE\" " +
+                "WHERE (\"K1\", \"K2\", \"KEYED2_TABLE\".\"__RNN\") > (?, ?, CAST(? AS BIGINT)) " +
+                "ORDER BY \"K1\" ASC, \"K2\" ASC, \"RRN__\" ASC FETCH FIRST 1000 ROWS ONLY",
+            sql
+        )
+        assertEquals(listOf("A", "7", "42"), params)
+        // pages grow tenfold at each resume, up to 100 times the page size
+        assertTrue(adapter.getResumeSqlStatement(last).first.endsWith("FETCH FIRST 10000 ROWS ONLY"))
+        assertTrue(adapter.getResumeSqlStatement(last).first.endsWith("FETCH FIRST 10000 ROWS ONLY"))
+    }
+
+    @Test
+    fun keyedPlainReadIsNotCappedWhenPagingIsOff() {
+        val adapter = keyedAdapterFor(PostgreSQLDialect(pageSize = 0))
+        adapter.setRead(ReadMethod.READ)
+        val (sql, _) = adapter.getSQLStatement()
+
+        assertTrue(sql.endsWith("ORDER BY \"CODE\" ASC, \"RRN__\" ASC"), "was: $sql")
+        assertFalse(adapter.isPaged())
     }
 
     @Test

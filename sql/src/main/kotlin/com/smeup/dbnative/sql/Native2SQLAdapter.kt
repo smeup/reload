@@ -44,6 +44,10 @@ class ReadInstruction(var method: ReadMethod, var keys: List<String>) {
  *  into [com.smeup.dbnative.file.Result.rrn] instead. */
 internal const val RRN_COLUMN = "RRN__"
 
+/** Growth of the page size at each resume of a paged read, and its cap (times [SQLDialect.pageSize]). */
+private const val PAGE_GROWTH = 10
+private const val MAX_PAGE_FACTOR = 100
+
 /** Name of the column that makes a table a *session table*: it holds the id of the session that owns
  *  each row (see `ConnectionProvider.currentSessionIdOrNull`). Like `__RNN` it is a convention column
  *  that is not part of the RPG-visible [FileMetadata.fields]: reload fills it on WRITE and restricts
@@ -422,15 +426,25 @@ class Native2SQL(
         return Pair(where, buildReplacements(keys) + rrn)
     }
 
+    /** Records after ([forward]) / before the record with key [keys] and RRN [rrn], in key then RRN order, as one
+     *  row-value comparison (see [SQLDialect.continuesByRowValue]). */
+    private fun afterKeyAndRrn(keys: List<String>, rrn: String, forward: Boolean): Pair<String, List<String>> {
+        val lhs = (effectiveKeys.map { "\"$it\"" } + dialect.rrnSelectExpression(quotedTableName())).joinToString(", ", "(", ")")
+        val rhs = (effectiveKeys.map { "?" } + dialect.rrnParameterPlaceholder()).joinToString(", ", "(", ")")
+        val cmp = if (forward) Comparison.GT else Comparison.LT
+        return Pair("$lhs ${cmp.symbol} $rhs", buildReplacements(keys) + rrn)
+    }
+
     private fun buildDialectPositioningSQL(columns: String, tableName: String, forward: Boolean): Pair<String, List<String>> {
         val inst = lastPositioningInstruction!!
-        val conditions = directRrnExpr()?.let { expr ->
+        val tieBreakRrn = continuationRrn?.takeIf { !rrnMode && hasRrnColumn }
+        val byRowValue = tieBreakRrn != null && dialect.continuesByRowValue() && inst.keys.size == effectiveKeys.size
+        val conditions = if (byRowValue) listOf(afterKeyAndRrn(inst.keys, tieBreakRrn!!, forward)) else directRrnExpr()?.let { expr ->
             buildRrnDirectPositioningConditions(expr, inst.keys[0], inst.method, forward)
         } ?: dialect.buildPositioningConditions(
             effectiveKeys, inst.keys, inst.method, forward, ::buildReplacements
         )
-        val tieBreakRrn = continuationRrn?.takeIf { !rrnMode && hasRrnColumn }
-        val allConditions = if (tieBreakRrn == null) conditions else conditions + sameKeyByRrn(inst.keys, tieBreakRrn, forward)
+        val allConditions = if (tieBreakRrn == null || byRowValue) conditions else conditions + sameKeyByRrn(inst.keys, tieBreakRrn, forward)
         var sql = allConditions.joinToString(" UNION ") { (where, _) ->
             "SELECT $columns FROM $tableName WHERE ${restrictedToSession(where)}"
         } + " ${getSQLOrderByClause()}"
@@ -439,7 +453,7 @@ class Native2SQL(
             // page resume, which both continue after a row by RRN
             sql += ", \"$RRN_COLUMN\" ${getSortOrder().symbol}"
         }
-        dialect.pageSize()?.let { sql += " FETCH FIRST $it ROWS ONLY" }
+        pageSize()?.let { sql += " FETCH FIRST $it ROWS ONLY" }
         return Pair(sql, allConditions.flatMap { withSessionParam(it.second) })
     }
 
@@ -453,7 +467,19 @@ class Native2SQL(
 
     fun hasPositioning(): Boolean = lastPositioningInstruction != null
 
-    fun pageSize(): Int? = dialect.pageSize()
+    /** True while the active query is the capped plain READ of a keyed file (see [getReadCoherentSql]). */
+    private var pagedPlainRead = false
+
+    /** True when the active query is capped by [SQLDialect.pageSize] and can go on with [getResumeSqlStatement]. */
+    fun isPaged(): Boolean = hasPositioning() || pagedPlainRead
+
+    /** Pages resumed so far by the active query: each resume asks for [PAGE_GROWTH] times more rows, up to
+     *  [MAX_PAGE_FACTOR] times [SQLDialect.pageSize]. A read that stops early keeps the small first page (PostgreSQL
+     *  walks the key index); a read that goes on to the end of the file needs a few queries instead of one per page. */
+    private var pageFactor = 1
+
+    /** Rows asked by the active query (null: not capped). */
+    fun pageSize(): Int? = dialect.pageSize()?.let { it * pageFactor }
 
     /**
      * Builds the SQL to continue a positioning-based scan once its current page (capped by
@@ -463,7 +489,9 @@ class Native2SQL(
      * readEqual key filter) is unaffected by this internal repage.
      */
     fun getResumeSqlStatement(lastRecord: Record): Pair<String, List<String>> {
-        checkPositioning()
+        if (!pagedPlainRead) checkPositioning()
+        pagedPlainRead = false
+        pageFactor = minOf(pageFactor * PAGE_GROWTH, MAX_PAGE_FACTOR)
         val forward = lastReadInstruction!!.method.forward
         val resumeMethod = if (forward) PositioningMethod.SETGT else PositioningMethod.SETLL
         val resumeKeys = effectiveKeys.map { lastRecord[it].orEmpty() }
@@ -499,6 +527,8 @@ class Native2SQL(
     }
 
     fun getSQLStatement(): Pair<String, List<String>> {
+        pagedPlainRead = false
+        pageFactor = 1
         when (lastReadInstruction!!.method) {
             ReadMethod.CHAIN -> {
                 checkReadKeys()
@@ -550,12 +580,28 @@ class Native2SQL(
             // only backward case, requires positioning first - see checkPositioning()). For an
             // unkeyed (RRN mode) file, order by RRN ascending so arrival-sequence reads stay in
             // insertion order like they did before __RNN replaced the ROW_NUMBER()-numbered
-            // derived table (which every query, positioned or not, used to read through). Left
-            // out when the column is missing (directRrnExpr() is rrnMode-only, hasRrnColumn-blind)
-            // or for a keyed file, whose plain-READ order was never guaranteed either way.
-            val orderBy = directRrnExpr()?.takeIf { hasRrnColumn }?.let { " ORDER BY $it ASC" }.orEmpty()
+            // derived table (which every query, positioned or not, used to read through); left
+            // out when the column is missing (directRrnExpr() is rrnMode-only, hasRrnColumn-blind).
+            // A keyed file is read in key order, as on IBM i, then by RRN (arrival order) among
+            // duplicates, as positioned reads and CHAIN do: without an ORDER BY PostgreSQL returns
+            // the rows in physical order, which an UPDATE changes, and every logical of the same
+            // table would come back in the same order. Capped by the dialect page size and resumed
+            // like a positioned read (it is a SETLL *LOVAL + READ): with the cap PostgreSQL walks the
+            // index of the keys, without it it sorts the whole table even when the program reads
+            // only its first records.
             val where = sessionPredicate?.let { " WHERE $it" }.orEmpty()
-            return Pair("SELECT $columns FROM $tableName$where$orderBy", withSessionParam(emptyList()))
+            if (rrnMode) {
+                val orderBy = directRrnExpr()?.takeIf { hasRrnColumn }?.let { " ORDER BY $it ASC" }.orEmpty()
+                return Pair("SELECT $columns FROM $tableName$where$orderBy", withSessionParam(emptyList()))
+            }
+            val orderBy = (effectiveKeys.map { "\"$it\" ASC" } + listOfNotNull("\"$RRN_COLUMN\" ASC".takeIf { hasRrnColumn }))
+                .joinToString(prefix = " ORDER BY ", separator = ", ")
+            var sql = "SELECT $columns FROM $tableName$where$orderBy"
+            dialect.pageSize()?.let {
+                sql += " FETCH FIRST $it ROWS ONLY"
+                pagedPlainRead = true
+            }
+            return Pair(sql, withSessionParam(emptyList()))
         }
         return buildDialectPositioningSQL(columns, tableName, lastReadInstruction!!.method.forward)
     }
