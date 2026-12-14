@@ -485,7 +485,7 @@ class SQLDBFile(
             count++
             if (result.record.isEmpty()) {
                 val pageSize = adapter.pageSize()
-                val canResumeNextPage = adapter.hasPositioning() && actualRecord != null &&
+                val canResumeNextPage = adapter.isPaged() && actualRecord != null &&
                         pageSize != null && rowsInCurrentPage == pageSize
                 if (canResumeNextPage) {
                     logEvent(LoggingKey.read_data) { "Page of $pageSize rows exhausted, fetching next page" }

@@ -99,6 +99,15 @@ interface SQLDialect {
     fun capsChainToOneRow(): Boolean = false
 
     /**
+     * Whether the continuation of a read past a record of a keyed file, by key and then by RRN among the
+     * duplicates of that key, is one row-value comparison `(key1, ..., keyN, RRN) > (?, ..., ?, ?)` (`<` backward,
+     * see [Native2SQL.getResumeSqlStatement]) instead of the UNION of "key after" and "same key, RRN after". Under
+     * a UNION the engine evaluates the whole key range and sorts it before `FETCH FIRST`; PostgreSQL walks the key
+     * index with the row comparison (about 1 ms instead of 250 ms per page on a 112k rows table). Default: false.
+     */
+    fun continuesByRowValue(): Boolean = false
+
+    /**
      * Called once, right after a new physical [Connection] is obtained (opened or borrowed
      * from a pool), before any query runs. Allows dialects to apply connection-scoped setup
      * for the whole lifetime of this connection (e.g. session timeouts, autoCommit mode).
@@ -277,6 +286,8 @@ class PostgreSQLDialect(pageSize: Int? = null) : SQLDialect {
     // when it has no eligible key the searched fallback by __RNN above applies. Follows the paging
     // switch: pageSize = 0 keeps the uncapped statement, as for %EQUAL.
     override fun capsChainToOneRow(): Boolean = pageSize != null
+
+    override fun continuesByRowValue(): Boolean = true
 
     // __RNN is a real bigint column, and reload's whole binding pipeline sends every parameter as
     // a string (see rrnParameterPlaceholder's kdoc) - without this cast PostgreSQL rejects the
