@@ -17,11 +17,23 @@
 
 package com.smeup.dbnative.model
 
-data class FileMetadata(var name: String, var tableName:String, var fields: List<Field>, var fileKeys:List<String>)
+/**
+ * @property fileKeys the key fields, in key order (names only).
+ * @property descendingKeys the key fields of [fileKeys] declared `DESCEND` in the DDS: their values run from the highest
+ * to the lowest in key order. ORDER BY and the positioning operations (SETLL, SETGT, READ, READP...) follow the
+ * direction of each key, as on IBM i. Empty: every key is ascending.
+ */
+data class FileMetadata @JvmOverloads constructor(
+    var name: String,
+    var tableName: String,
+    var fields: List<Field>,
+    var fileKeys: List<String>,
+    var descendingKeys: Set<String> = emptySet()
+)
 
 /**
  * The metadata a file opened as [fileName] works with: a copy, so the file does not share a mutable
  * instance with the caller, where an empty [FileMetadata.tableName] defaults to the file name.
  */
 fun FileMetadata.copyForOpen(fileName: String): FileMetadata =
-    copy(tableName = tableName.ifEmpty { fileName.uppercase() }, fields = fields.toList(), fileKeys = fileKeys.toList())
+    copy(tableName = tableName.ifEmpty { fileName.uppercase() }, fields = fields.toList(), fileKeys = fileKeys.toList(), descendingKeys = descendingKeys.toSet())

@@ -147,6 +147,22 @@ private fun resolvePageSize(pageSize: Int?, default: Int?): Int? = when {
  *  [SQLDialect.buildPositioningConditions]'s general multi-key machinery - RRN-mode positioning
  *  is always single-key, so the per-key-level UNION strategy that exists for real key tuples is
  *  unneeded there. */
+/** The same comparison on a key whose values run the other way (`DESCEND`): `>` becomes `<`, `>=` becomes `<=`. */
+internal fun Comparison.reversed(): Comparison = when (this) {
+    Comparison.GT -> Comparison.LT
+    Comparison.GE -> Comparison.LE
+    Comparison.LT -> Comparison.GT
+    Comparison.LE -> Comparison.GE
+    else -> this
+}
+
+/** The comparison that also holds on equal values: `>` becomes `>=`, `<` becomes `<=`. */
+internal fun Comparison.inclusive(): Comparison = when (this) {
+    Comparison.GT -> Comparison.GE
+    Comparison.LT -> Comparison.LE
+    else -> this
+}
+
 internal fun comparisonFor(method: PositioningMethod, forward: Boolean): Pair<Comparison, Comparison> =
     when {
         forward  && method == PositioningMethod.SETLL -> Pair(Comparison.GE, Comparison.GT)

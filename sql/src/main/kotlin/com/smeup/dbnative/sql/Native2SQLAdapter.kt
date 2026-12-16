@@ -111,6 +111,15 @@ class Native2SQL(
      *  keys, or (RRN mode) the single synthetic RRN column. */
     private val effectiveKeys: List<String> = if (rrnMode) listOf(RRN_COLUMN) else fileMetadata.fileKeys
 
+    /** One flag per [effectiveKeys]: true for a key declared `DESCEND` ([FileMetadata.descendingKeys]). */
+    private val descending: List<Boolean> = effectiveKeys.map { !rrnMode && it in fileMetadata.descendingKeys }
+
+    /** True when at least one key is `DESCEND`: positioning then needs a comparison per key (see [buildDialectPositioningSQL]). */
+    private val hasDescendingKey: Boolean = descending.any { it }
+
+    /** `ASC`/`DESC` of the key at [index] for a read in key order ([forward]) or in reverse key order. */
+    private fun keyOrder(index: Int, forward: Boolean): String = if (forward != descending[index]) "ASC" else "DESC"
+
     /**
      * Build values replacements for store procedures settings empty numerics values as 0
      */
@@ -390,17 +399,17 @@ class Native2SQL(
      */
     private fun chainOrderBy(givenKeys: Int): String {
         if (rrnMode) return ""
-        val order = effectiveKeys.drop(givenKeys).map { "\"$it\" ASC" } +
+        val order = (givenKeys until effectiveKeys.size).map { "\"${effectiveKeys[it]}\" ${keyOrder(it, true)}" } +
                 listOfNotNull("\"$RRN_COLUMN\" ASC".takeIf { hasRrnColumn })
         return if (order.isEmpty()) "" else order.joinToString(prefix = " ORDER BY ", separator = ", ")
     }
 
     private fun getSQLOrderByClause(): String {
-        val sortOrder = getSortOrder()
+        val forward = getSortOrder() == SortOrder.ASCEDING
         return effectiveKeys.indices.joinToString(
             prefix = "ORDER BY ",
             separator = ", "
-        ) { "${keyExpr(it)} ${sortOrder.symbol}" }
+        ) { "${keyExpr(it)} ${keyOrder(it, forward)}" }
     }
 
     /** For RRN mode with a [directRrnExpr] only (DB2, PostgreSQL): the single-fragment equivalent
@@ -435,16 +444,52 @@ class Native2SQL(
         return Pair("$lhs ${cmp.symbol} $rhs", buildReplacements(keys) + rrn)
     }
 
+    /**
+     * For a file with a key declared `DESCEND`: the records after ([forward]) / before the position [keys] (then, with
+     * [rrn], after/before that RRN among the duplicates of the key) as ONE predicate, the lexicographic comparison
+     * written out key by key, each key in its own direction: `k1 >= ? AND (k1 > ? OR (k2 <= ? AND (k2 < ? OR ...)))`
+     * (`<` on a descending key). One row-value comparison cannot mix directions, and the per-key UNION makes the
+     * engine read and sort the whole key range before `FETCH FIRST` (75 ms per page on 85k rows of PostgreSQL); the
+     * leading bound of this predicate lets it walk the key index and stop at the page (0.3 ms).
+     */
+    private fun lexicographicCondition(
+        keys: List<String>,
+        method: PositioningMethod,
+        forward: Boolean,
+        rrn: String?
+    ): Pair<String, List<String>> {
+        val (lastCmp, strictCmp) = comparisonFor(method, forward)
+        val values = buildReplacements(keys)
+        val levels = keys.indices.map { Triple("\"${effectiveKeys[it]}\"", "?", values[it]) to descending[it] } +
+            listOfNotNull(rrn?.let { Triple(dialect.rrnSelectExpression(quotedTableName()), dialect.rrnParameterPlaceholder(), it) to false })
+        fun directed(cmp: Comparison, desc: Boolean) = if (desc) cmp.reversed() else cmp
+        val (last, lastDesc) = levels.last()
+        var where = "${last.first} ${directed(if (rrn != null) strictCmp else lastCmp, lastDesc).symbol} ${last.second}"
+        var params = listOf(last.third)
+        for ((level, desc) in levels.dropLast(1).asReversed()) {
+            val (lhs, placeholder, value) = level
+            val strict = directed(strictCmp, desc)
+            where = "$lhs ${strict.inclusive().symbol} $placeholder AND ($lhs ${strict.symbol} $placeholder OR $where)"
+            params = listOf(value, value) + params
+        }
+        return Pair(where, params)
+    }
+
     private fun buildDialectPositioningSQL(columns: String, tableName: String, forward: Boolean): Pair<String, List<String>> {
         val inst = lastPositioningInstruction!!
         val tieBreakRrn = continuationRrn?.takeIf { !rrnMode && hasRrnColumn }
-        val byRowValue = tieBreakRrn != null && dialect.continuesByRowValue() && inst.keys.size == effectiveKeys.size
-        val conditions = if (byRowValue) listOf(afterKeyAndRrn(inst.keys, tieBreakRrn!!, forward)) else directRrnExpr()?.let { expr ->
-            buildRrnDirectPositioningConditions(expr, inst.keys[0], inst.method, forward)
-        } ?: dialect.buildPositioningConditions(
-            effectiveKeys, inst.keys, inst.method, forward, ::buildReplacements
-        )
-        val allConditions = if (tieBreakRrn == null || byRowValue) conditions else conditions + sameKeyByRrn(inst.keys, tieBreakRrn, forward)
+        val fullKey = inst.keys.size == effectiveKeys.size
+        // one row-value comparison cannot mix directions: a file with a DESCEND key uses the expanded comparison
+        val byRowValue = tieBreakRrn != null && dialect.continuesByRowValue() && fullKey && !hasDescendingKey
+        val rrnInCondition = hasDescendingKey && tieBreakRrn != null && fullKey
+        val conditions = when {
+            byRowValue -> listOf(afterKeyAndRrn(inst.keys, tieBreakRrn!!, forward))
+            hasDescendingKey -> listOf(lexicographicCondition(inst.keys, inst.method, forward, tieBreakRrn.takeIf { rrnInCondition }))
+            else -> directRrnExpr()?.let { expr ->
+                buildRrnDirectPositioningConditions(expr, inst.keys[0], inst.method, forward)
+            } ?: dialect.buildPositioningConditions(effectiveKeys, inst.keys, inst.method, forward, ::buildReplacements)
+        }
+        val allConditions = if (tieBreakRrn == null || byRowValue || rrnInCondition) conditions else conditions + sameKeyByRrn(inst.keys, tieBreakRrn, forward)
         var sql = allConditions.joinToString(" UNION ") { (where, _) ->
             "SELECT $columns FROM $tableName WHERE ${restrictedToSession(where)}"
         } + " ${getSQLOrderByClause()}"
@@ -594,7 +639,7 @@ class Native2SQL(
                 val orderBy = directRrnExpr()?.takeIf { hasRrnColumn }?.let { " ORDER BY $it ASC" }.orEmpty()
                 return Pair("SELECT $columns FROM $tableName$where$orderBy", withSessionParam(emptyList()))
             }
-            val orderBy = (effectiveKeys.map { "\"$it\" ASC" } + listOfNotNull("\"$RRN_COLUMN\" ASC".takeIf { hasRrnColumn }))
+            val orderBy = (effectiveKeys.indices.map { "\"${effectiveKeys[it]}\" ${keyOrder(it, true)}" } + listOfNotNull("\"$RRN_COLUMN\" ASC".takeIf { hasRrnColumn }))
                 .joinToString(prefix = " ORDER BY ", separator = ", ")
             var sql = "SELECT $columns FROM $tableName$where$orderBy"
             dialect.pageSize()?.let {
