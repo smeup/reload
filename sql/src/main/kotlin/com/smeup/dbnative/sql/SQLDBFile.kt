@@ -453,7 +453,9 @@ class SQLDBFile(
     private fun executeQuery(sql: String, values: List<String>) {
         eof = false
         rowsInCurrentPage = 0
-        resultSetUpdatable = dialect.isResultSetUpdatable(sql)
+        // select/omit: an UPDATE may change the columns of the rules, which some engines do not allow through a
+        // cursor whose WHERE reads them (HSQLDB: "attempt to assign to non-updatable column"); by RRN it always goes
+        resultSetUpdatable = dialect.isResultSetUpdatable(sql) && !(hasRrnColumn && fileMetadata.implicitWhere.isNotBlank())
         closeResultSet()
         logEvent(LoggingKey.execute_inquiry) { "Preparing statement for query: $sql with bingings: $values" }
         val stm: PreparedStatement
