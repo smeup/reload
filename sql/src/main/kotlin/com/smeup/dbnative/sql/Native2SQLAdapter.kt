@@ -444,20 +444,52 @@ class Native2SQL(
         return Pair("$lhs ${cmp.symbol} $rhs", buildReplacements(keys) + rrn)
     }
 
+    /**
+     * For a file with a key declared `DESCEND`: the records after ([forward]) / before the position [keys] (then, with
+     * [rrn], after/before that RRN among the duplicates of the key) as ONE predicate, the lexicographic comparison
+     * written out key by key, each key in its own direction: `k1 >= ? AND (k1 > ? OR (k2 <= ? AND (k2 < ? OR ...)))`
+     * (`<` on a descending key). One row-value comparison cannot mix directions, and the per-key UNION makes the
+     * engine read and sort the whole key range before `FETCH FIRST` (75 ms per page on 85k rows of PostgreSQL); the
+     * leading bound of this predicate lets it walk the key index and stop at the page (0.3 ms).
+     */
+    private fun lexicographicCondition(
+        keys: List<String>,
+        method: PositioningMethod,
+        forward: Boolean,
+        rrn: String?
+    ): Pair<String, List<String>> {
+        val (lastCmp, strictCmp) = comparisonFor(method, forward)
+        val values = buildReplacements(keys)
+        val levels = keys.indices.map { Triple("\"${effectiveKeys[it]}\"", "?", values[it]) to descending[it] } +
+            listOfNotNull(rrn?.let { Triple(dialect.rrnSelectExpression(quotedTableName()), dialect.rrnParameterPlaceholder(), it) to false })
+        fun directed(cmp: Comparison, desc: Boolean) = if (desc) cmp.reversed() else cmp
+        val (last, lastDesc) = levels.last()
+        var where = "${last.first} ${directed(if (rrn != null) strictCmp else lastCmp, lastDesc).symbol} ${last.second}"
+        var params = listOf(last.third)
+        for ((level, desc) in levels.dropLast(1).asReversed()) {
+            val (lhs, placeholder, value) = level
+            val strict = directed(strictCmp, desc)
+            where = "$lhs ${strict.inclusive().symbol} $placeholder AND ($lhs ${strict.symbol} $placeholder OR $where)"
+            params = listOf(value, value) + params
+        }
+        return Pair(where, params)
+    }
+
     private fun buildDialectPositioningSQL(columns: String, tableName: String, forward: Boolean): Pair<String, List<String>> {
         val inst = lastPositioningInstruction!!
         val tieBreakRrn = continuationRrn?.takeIf { !rrnMode && hasRrnColumn }
-        // one row-value comparison cannot mix directions: with a DESCEND key the per-key conditions are used instead
-        val byRowValue = tieBreakRrn != null && dialect.continuesByRowValue() && inst.keys.size == effectiveKeys.size &&
-            !hasDescendingKey
-        val conditions = if (byRowValue) listOf(afterKeyAndRrn(inst.keys, tieBreakRrn!!, forward)) else directRrnExpr()?.let { expr ->
-            buildRrnDirectPositioningConditions(expr, inst.keys[0], inst.method, forward)
-        } ?: if (hasDescendingKey) {
-            unionPositioningConditions(effectiveKeys, inst.keys, inst.method, forward, ::buildReplacements, descending)
-        } else {
-            dialect.buildPositioningConditions(effectiveKeys, inst.keys, inst.method, forward, ::buildReplacements)
+        val fullKey = inst.keys.size == effectiveKeys.size
+        // one row-value comparison cannot mix directions: a file with a DESCEND key uses the expanded comparison
+        val byRowValue = tieBreakRrn != null && dialect.continuesByRowValue() && fullKey && !hasDescendingKey
+        val rrnInCondition = hasDescendingKey && tieBreakRrn != null && fullKey
+        val conditions = when {
+            byRowValue -> listOf(afterKeyAndRrn(inst.keys, tieBreakRrn!!, forward))
+            hasDescendingKey -> listOf(lexicographicCondition(inst.keys, inst.method, forward, tieBreakRrn.takeIf { rrnInCondition }))
+            else -> directRrnExpr()?.let { expr ->
+                buildRrnDirectPositioningConditions(expr, inst.keys[0], inst.method, forward)
+            } ?: dialect.buildPositioningConditions(effectiveKeys, inst.keys, inst.method, forward, ::buildReplacements)
         }
-        val allConditions = if (tieBreakRrn == null || byRowValue) conditions else conditions + sameKeyByRrn(inst.keys, tieBreakRrn, forward)
+        val allConditions = if (tieBreakRrn == null || byRowValue || rrnInCondition) conditions else conditions + sameKeyByRrn(inst.keys, tieBreakRrn, forward)
         var sql = allConditions.joinToString(" UNION ") { (where, _) ->
             "SELECT $columns FROM $tableName WHERE ${restrictedToSession(where)}"
         } + " ${getSQLOrderByClause()}"

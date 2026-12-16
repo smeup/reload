@@ -156,6 +156,13 @@ internal fun Comparison.reversed(): Comparison = when (this) {
     else -> this
 }
 
+/** The comparison that also holds on equal values: `>` becomes `>=`, `<` becomes `<=`. */
+internal fun Comparison.inclusive(): Comparison = when (this) {
+    Comparison.GT -> Comparison.GE
+    Comparison.LT -> Comparison.LE
+    else -> this
+}
+
 internal fun comparisonFor(method: PositioningMethod, forward: Boolean): Pair<Comparison, Comparison> =
     when {
         forward  && method == PositioningMethod.SETLL -> Pair(Comparison.GE, Comparison.GT)
@@ -167,27 +174,23 @@ internal fun comparisonFor(method: PositioningMethod, forward: Boolean): Pair<Co
 /**
  * Per-key-level UNION strategy: one fragment per key-prefix length, combined by Native2SQL
  * with UNION. Portable to any engine, since it doesn't rely on row-value constructor support.
- * Also the strategy for a file with keys declared `DESCEND` ([descending], one flag per file key): the comparison on
- * a descending key is reversed ("after in key order" is a lower value), which one row-value comparison cannot express
- * when the directions are mixed.
  */
-internal fun unionPositioningConditions(
+private fun unionPositioningConditions(
     fileKeys: List<String>,
     positioningKeys: List<String>,
     method: PositioningMethod,
     forward: Boolean,
-    buildReplacements: (List<String>) -> List<String>,
-    descending: List<Boolean> = emptyList()
+    buildReplacements: (List<String>) -> List<String>
 ): List<Pair<String, List<String>>> {
     val (firstCmp, otherCmp) = comparisonFor(method, forward)
     return (positioningKeys.size downTo 1).map { i ->
         val where = (0 until i).joinToString(" AND ") { idx ->
             val cmp = when {
-                idx < i - 1               -> Comparison.EQ
-                i == positioningKeys.size -> firstCmp
-                else                      -> otherCmp
+                idx < i - 1               -> Comparison.EQ.symbol
+                i == positioningKeys.size -> firstCmp.symbol
+                else                      -> otherCmp.symbol
             }
-            "\"${fileKeys[idx]}\" ${(if (descending.getOrElse(idx) { false }) cmp.reversed() else cmp).symbol} ?"
+            "\"${fileKeys[idx]}\" $cmp ?"
         }
         Pair(where, buildReplacements(positioningKeys.subList(0, i)))
     }
