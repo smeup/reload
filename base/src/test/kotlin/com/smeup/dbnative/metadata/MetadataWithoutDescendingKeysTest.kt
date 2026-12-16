@@ -25,7 +25,7 @@ import kotlin.test.assertEquals
 
 class MetadataWithoutDescendingKeysTest {
 
-    /** Metadata written before `descendingKeys` existed: every key is ascending. */
+    /** Metadata written before `descendingKeys` and `implicitWhere` existed: every key is ascending, no select/omit. */
     @Test
     fun jsonWithoutDescendingKeysOpensWithAscendingKeys() {
         val dir = Files.createTempDirectory("reload-md").toFile()
@@ -36,6 +36,8 @@ class MetadataWithoutDescendingKeysTest {
         val metadata = MetadataSerializer.jsonToMetadata(dir.path, "OLDFILE")
         assertEquals(emptySet(), metadata.descendingKeys)
         assertEquals(emptySet(), metadata.copyForOpen("OLDFILE").descendingKeys)
+        assertEquals("", metadata.implicitWhere)
+        assertEquals("", metadata.copyForOpen("OLDFILE").implicitWhere)
         dir.deleteRecursively()
     }
 }
