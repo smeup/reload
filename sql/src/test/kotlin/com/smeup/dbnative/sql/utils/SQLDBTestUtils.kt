@@ -136,7 +136,9 @@ enum class TestSQLDBType(
     POSTGRES(
         ConnectionConfig(
             fileName = "*",
-            url = "jdbc:postgresql://localhost:5432/postgres",
+            // reload binds every parameter as a string: as in the ME datasources, stringtype=unspecified lets
+            // PostgreSQL convert it to the column type (numeric, bigint) instead of refusing varchar
+            url = "jdbc:postgresql://localhost:5432/postgres?stringtype=unspecified",
             user = System.getenv("PG_USER") ?: "root",
             password = System.getenv("PG_PASSWORD") ?: "root",
             driver = "org.postgresql.Driver",
