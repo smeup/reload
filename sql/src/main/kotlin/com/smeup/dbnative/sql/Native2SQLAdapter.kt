@@ -71,10 +71,22 @@ class Native2SQL(
     /** `"__SID" = ?` for a session table, null otherwise. */
     private val sessionPredicate: String? = sessionId?.let { "\"$SESSION_ID_COLUMN\" = ?" }
 
-    /** [where] restricted to the rows of the session (a no-op for an ordinary table). [where] is wrapped in
-     *  parentheses because the dialects may produce `OR` conditions. */
+    /**
+     * What every read of the file is restricted to: the rows of the session ([sessionPredicate]) and, for a logical file
+     * with select/omit, the rows that meet its rules ([FileMetadata.implicitWhere], written as it is: the metadata is a
+     * trusted source). As on IBM i, a record the rules leave out is not read, not found by CHAIN and not seen by
+     * `%EQUAL`, whatever the positioning; writes go by RRN and are not restricted (a record written through the
+     * logical that its rules leave out is stored, and not read back through it). The session predicate comes first, so
+     * that its value stays the first bound parameter ([withSessionParam]); the rules bind none. Null: no restriction.
+     */
+    private val filePredicate: String? =
+        listOfNotNull(sessionPredicate, fileMetadata.implicitWhere.takeIf { it.isNotBlank() }?.let { "($it)" })
+            .joinToString(" AND ").ifEmpty { null }
+
+    /** [where] restricted by [filePredicate] (a no-op for an ordinary table). [where] is wrapped in parentheses
+     *  because the dialects may produce `OR` conditions. */
     private fun restrictedToSession(where: String): String =
-        if (sessionPredicate == null) where else "$sessionPredicate AND ($where)"
+        if (filePredicate == null) where else "$filePredicate AND ($where)"
 
     /** [params] preceded by the session id, matching [restrictedToSession] / [sessionPredicate]. */
     private fun withSessionParam(params: List<String>): List<String> =
@@ -565,7 +577,7 @@ class Native2SQL(
             (0 until n).map { placeholderFor(it) },
             Comparison.EQ,
             quotedTableName(),
-            sessionPredicate
+            filePredicate
         )
         dialect.pageSize()?.let { sql += " FETCH FIRST 1 ROWS ONLY" }
         return Pair(sql, withSessionParam(lastPositioningInstruction!!.keys))
@@ -584,7 +596,7 @@ class Native2SQL(
                     (0 until n).map { placeholderFor(it) },
                     Comparison.EQ,
                     quotedTableName(),
-                    sessionPredicate
+                    filePredicate
                 )
                 // CHAIN uses only the first record of the result: without a cap PostgreSQL ships every row
                 // sharing the key (thousands per call for a low-selectivity key). The cap needs an order, or
@@ -634,7 +646,7 @@ class Native2SQL(
             // like a positioned read (it is a SETLL *LOVAL + READ): with the cap PostgreSQL walks the
             // index of the keys, without it it sorts the whole table even when the program reads
             // only its first records.
-            val where = sessionPredicate?.let { " WHERE $it" }.orEmpty()
+            val where = filePredicate?.let { " WHERE $it" }.orEmpty()
             if (rrnMode) {
                 val orderBy = directRrnExpr()?.takeIf { hasRrnColumn }?.let { " ORDER BY $it ASC" }.orEmpty()
                 return Pair("SELECT $columns FROM $tableName$where$orderBy", withSessionParam(emptyList()))

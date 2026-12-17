@@ -35,11 +35,15 @@ object MetadataSerializer {
         val gson = Gson()
         val fileMetadata: FileMetadata = gson.fromJson(json, FileMetadata::class.java)
 
-        // Gson builds the object without its constructor: a field missing from the JSON (descendingKeys, in every
-        // metadata written before it existed) is left null instead of taking its default
+        // Gson builds the object without its constructor: a field missing from the JSON (descendingKeys and
+        // implicitWhere, in every metadata written before they existed) is left null instead of taking its default
         @Suppress("SENSELESS_COMPARISON")
         if (fileMetadata.descendingKeys == null) {
             fileMetadata.descendingKeys = emptySet()
+        }
+        @Suppress("SENSELESS_COMPARISON")
+        if (fileMetadata.implicitWhere == null) {
+            fileMetadata.implicitWhere = ""
         }
 
         // if fileName field is undefined, set it with metadata file name

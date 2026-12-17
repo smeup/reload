@@ -22,13 +22,17 @@ package com.smeup.dbnative.model
  * @property descendingKeys the key fields of [fileKeys] declared `DESCEND` in the DDS: their values run from the highest
  * to the lowest in key order. ORDER BY and the positioning operations (SETLL, SETGT, READ, READP...) follow the
  * direction of each key, as on IBM i. Empty: every key is ascending.
+ * @property implicitWhere the select/omit rules of a logical file (DDS `S`/`O`), as an SQL condition on the columns of
+ * [tableName] (e.g. `"F§D04B" IN ('A', 'Z')`): the file reads only the records that meet it, as on IBM i. Written as it
+ * is into the SQL (the metadata is a trusted source). Empty: no select/omit.
  */
 data class FileMetadata @JvmOverloads constructor(
     var name: String,
     var tableName: String,
     var fields: List<Field>,
     var fileKeys: List<String>,
-    var descendingKeys: Set<String> = emptySet()
+    var descendingKeys: Set<String> = emptySet(),
+    var implicitWhere: String = ""
 )
 
 /**
