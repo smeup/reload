@@ -144,3 +144,56 @@ Known limitations:
   session's rows take the numbers in between. Reading the RRN of a record and positioning on it later (CHAIN or
   SETLL by RRN) works, and never reaches another session's row; relying on the absolute value (e.g. "RRN 1 is the
   first record") does not.
+
+## Logical files with select/omit (`implicitWhere`)
+
+The select/omit rules of a logical file (the DDS `S`/`O` lines) reach reload as `implicitWhere` in the file
+metadata: an SQL condition on the columns of the physical table. Reload adds it to every read of the file (READ,
+SETLL/SETGT positioning, page resume, CHAIN, READE/READPE, `%EQUAL`), so the logical file returns only the records
+that meet its rules, as on IBM i. An empty `implicitWhere` means no select/omit.
+
+### Index of a logical file with select/omit (PostgreSQL)
+
+Every logical file has its index on the physical table, named after the logical and built on its keys. For a
+logical file with select/omit that index must be **partial**, as its access path on IBM i holds only the records
+that meet the rules. Given the metadata of the logical:
+
+```json
+"name": "<LOGICAL>",
+"tableName": "<TABLE>",
+"accessFields": ["<K1>", "<K2>", ...],
+"implicitWhere": "<CONDITION>"
+```
+
+its index is:
+
+```sql
+DROP INDEX IF EXISTS <logical>;
+CREATE INDEX <logical> ON "<TABLE>" ("<K1>", "<K2>", ...) WHERE <CONDITION>;
+```
+
+- columns: `accessFields` in the same order; a key written `"<K> DESC"` becomes `"<K>" DESC`;
+- predicate: `implicitWhere` copied as it is. It is the condition reload adds to every read, and PostgreSQL uses a
+  partial index only when the query implies its predicate: a predicate written differently may not be recognised;
+- `<TABLE>` (and the index in `DROP INDEX`) qualified with the schema of the environment;
+- it replaces the full index of the logical, it does not go next to it: the reads of the logical always carry the
+  rules, so they never need the full one. Another logical on the same keys without rules keeps its own full index.
+
+Example, `MUDB044L` on `MUDB040F` (`MUDB043L` has the same keys and no rules, its index stays full):
+
+```json
+"name": "MUDB044L",
+"tableName": "MUDB040F",
+"accessFields": ["F§D04D", "F§D04A"],
+"implicitWhere": "NOT(\"F§D04A\" <= 1000) AND NOT(\"F§D04C\" < 20250630) AND NOT(\"F§D04C\" > 20260601) AND \"F§D04B\" IN ('A', 'B', 'C', 'D')"
+```
+
+```sql
+DROP INDEX IF EXISTS mudb044l;
+CREATE INDEX mudb044l ON "MUDB040F" ("F§D04D", "F§D04A")
+  WHERE NOT("F§D04A" <= 1000) AND NOT("F§D04C" < 20250630) AND NOT("F§D04C" > 20260601) AND "F§D04B" IN ('A', 'B', 'C', 'D');
+```
+
+Without it a read of the logical walks the full key index and discards the records that do not meet the rules: on
+`MUDB044L` (6015 of 85006 rows meet them) a page of 100 rows took 1.8 ms instead of 0.27 ms (EXPLAIN ANALYZE).
+PostgreSQL uses the partial index forward and backward (READ and READP).
