@@ -366,7 +366,7 @@ class SQLDBFile(
                     changedFields.forEach { (column, value) -> rs?.updateObject(column, value) }
                     rs?.updateRow()
                 } catch (e: SQLException) {
-                    if (!dialect.isReadOnlyCursorError(e)) throw e
+                    if (!dialect.isReadOnlyCursorError(e)) throw withSelectOmitContext(e)
                     resultSetUpdatable = false
                     updateByRrn(changedFields, e)
                 }
@@ -445,6 +445,18 @@ class SQLDBFile(
             ps.executeUpdate()
         }
     }
+
+    /** A positioned UPDATE refused on a file with select/omit and no `__RNN` column (so no update by RRN either):
+     *  some engines (HSQLDB) refuse a cursor update of a column the WHERE of the rules reads. Says why, keeping the
+     *  engine error as cause; any other error is returned as it is. */
+    private fun withSelectOmitContext(e: SQLException): SQLException =
+        if (fileMetadata.implicitWhere.isBlank() || hasRrnColumn) e
+        else SQLException(
+            "UPDATE of ${fileMetadata.name} (table ${fileMetadata.tableName}) refused: the file has select/omit rules " +
+                "(implicitWhere) and its table has no __RNN column, so the record can be updated neither by RRN nor, " +
+                "on this database, through the cursor (${e.message})",
+            e.sqlState, e.errorCode, e
+        )
 
     private fun executeQuery(sqlAndValues: Pair<String, List<String>>) {
         executeQuery(sqlAndValues.first, sqlAndValues.second)
