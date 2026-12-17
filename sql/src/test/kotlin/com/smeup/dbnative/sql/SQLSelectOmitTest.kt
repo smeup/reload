@@ -26,9 +26,13 @@ import com.smeup.dbnative.model.FileMetadata
 import com.smeup.dbnative.sql.utils.dbManagerForTest
 import com.smeup.dbnative.sql.utils.destroyDatabase
 import org.junit.AfterClass
+import org.junit.Assume
 import org.junit.BeforeClass
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
+import java.sql.SQLException
 
 /**
  * Logical files with select/omit rules ([FileMetadata.implicitWhere]: the DDS rules as an SQL condition on the physical
@@ -291,5 +295,34 @@ class SQLSelectOmitTest {
         writeOmitted("P19L2", "A")
         updateOut("P19L2", "R4 upd R5 R6 R7 R10 EOF | R5 R6 R7 R10 EOF", mapOf("VB" to "A"))
         updateInto("P19L2", "R4 upd R5 R6 R7 R8 R10 EOF | R4 R5 R6 R7 R8 R10 EOF", listOf("K4", "4001"), mapOf("VB" to "B"))
+    }
+
+    /**
+     * A logical with select/omit on a table without `__RNN`: an UPDATE cannot go by RRN, it goes through the cursor,
+     * which HSQLDB refuses when the WHERE of the rules reads the changed column. The error says why, instead of the
+     * bare engine message. HSQLDB only: on PostgreSQL pgjdbc updates by primary key.
+     */
+    @Test
+    fun updateOfAFileWithRulesAndNoRrnColumnFailsWithAClearMessage() {
+        Assume.assumeTrue(base.connection.metaData.databaseProductName.contains("HSQL", ignoreCase = true))
+        val table = "P19NORRN"
+        base.connection.createStatement().use {
+            it.execute("CREATE TABLE \"$table\" (\"KD\" CHAR(3), \"KA\" DECIMAL(5, 0), \"VB\" CHAR(1), \"VV\" CHAR(3), PRIMARY KEY (\"KD\", \"KA\"))")
+            it.executeUpdate("INSERT INTO \"$table\" VALUES ('K1', 1000, 'A', 'R2')")
+        }
+        val manager = SQLDBMManager(base.connectionConfig)
+        try {
+            val fields = listOf(Field("KD"), Field("KA", numeric = true), Field("VB"), Field("VV"))
+            manager.registerMetadata(FileMetadata("P19NRL5", table, fields, listOf("KD", "KA"), implicitWhere = "\"VB\" IN ('A', 'Z')"), true)
+            val file = manager.openFile("P19NRL5")
+            val first = file.read()
+            assertEquals("R2", first.vv())
+            first.record["VB"] = "Z"
+            val e = assertFailsWith<SQLException> { file.update(first.record) }
+            assertTrue(e.message!!.contains("select/omit") && e.message!!.contains("__RNN"), e.message)
+        } finally {
+            manager.close()
+            base.connection.createStatement().use { it.execute("DROP TABLE \"$table\"") }
+        }
     }
 }
