@@ -38,6 +38,17 @@ interface DBFile: AutoCloseable {
     fun setgt(key: String): Boolean
     fun setgt(keys: List<String>): Boolean
 
+    /**
+     * Whether the file has a record at or after [keys] in its key order (by relative record number for a file without
+     * keys), among the records it can read: the outcome of a SETLL with [keys], `%FOUND` on IBM i. It neither moves
+     * the position nor changes the state of the file, so it can be asked later, only when the program reads `%FOUND`.
+     * Default: true, the outcome every SETLL had before this method.
+     */
+    fun setllFound(keys: List<String>): Boolean = true
+
+    /** Same as [setllFound] for a SETGT with [keys]: whether the file has a record after [keys]. */
+    fun setgtFound(keys: List<String>): Boolean = true
+
 
     // Read functions
     fun chain(key: String): Result

@@ -67,6 +67,16 @@ class DBFileWrapper (private val dbFile: DBFile, private val dbmManager: DBMMana
         return dbFile.setgt(keys)
     }
 
+    override fun setllFound(keys: List<String>): Boolean {
+        checkClosed()
+        return dbFile.setllFound(keys)
+    }
+
+    override fun setgtFound(keys: List<String>): Boolean {
+        checkClosed()
+        return dbFile.setgtFound(keys)
+    }
+
     override fun chain(key: String): Result {
         checkClosed()
         return dbFile.chain(key)
