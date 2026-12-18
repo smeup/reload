@@ -128,12 +128,8 @@ class SQLDescendingKeysTest {
      */
     @Test
     fun foundAfterSetllAndSetgt() {
-        // P17L0, keys all ascending, only with the default dialect: HSQLDB does not take the row-value comparison of
-        // the PostgreSQL dialect ("data type cast needed for parameter"), the same as for its positioned reads
         fun found(file: String, label: String, expected: Boolean, probe: DBFile.() -> Boolean) =
-            check(file, label, expected.toString(), if (file == L0) setOf("default") else managers.keys) {
-                listOf(probe().toString())
-            }
+            check(file, label, expected.toString()) { listOf(probe().toString()) }
         found(L2, "F01 SETLL 300/5", false) { setllFound(listOf("300", "5")) }
         found(L2, "F02 SETLL 300/15", true) { setllFound(listOf("300", "15")) }
         found(L2, "F03 SETGT 300/10", false) { setgtFound(listOf("300", "10")) }

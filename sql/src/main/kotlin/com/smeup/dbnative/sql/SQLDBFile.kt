@@ -131,6 +131,25 @@ class SQLDBFile(
         return true
     }
 
+    override fun setllFound(keys: List<String>): Boolean = positionFound(PositioningMethod.SETLL, keys)
+
+    override fun setgtFound(keys: List<String>): Boolean = positionFound(PositioningMethod.SETGT, keys)
+
+    /** One-row query of [Native2SQL.getPositionFoundSqlStatement], on its own statement: the read cursor is untouched. */
+    private fun positionFound(method: PositioningMethod, keys: List<String>): Boolean {
+        val (sql, values) = adapter.getPositionFoundSqlStatement(method, keys)
+        logEvent(LoggingKey.read_data) { "Probing $method on keys $keys: $sql with bindings: $values" }
+        val found: Boolean
+        measureTimeMillis {
+            val stm = preparedStatements.getOrPut(sql) { connection.prepareStatement(sql) }
+            stm.bind(values)
+            found = stm.executeQuery().use { it.next() }
+        }.apply {
+            logEvent(LoggingKey.read_data, "$method probe: found = $found", this)
+        }
+        return found
+    }
+
     override fun chain(key: String): Result {
         return chain(mutableListOf(key))
     }
