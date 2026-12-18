@@ -583,6 +583,30 @@ class Native2SQL(
         return Pair(sql, withSessionParam(lastPositioningInstruction!!.keys))
     }
 
+    /**
+     * The query that returns a row when the file has a record at or after ([PositioningMethod.SETLL]) / after
+     * ([PositioningMethod.SETGT]) [keys] in its key order, among the records it can read: `%FOUND` after SETLL/SETGT
+     * (verified on IBM i, jariko issue 859). Ordered by key, so the engine walks the key index and stops at the first
+     * row, found or not. On a keyed file the condition is always [lexicographicCondition], whose leading bound is
+     * strict for SETGT: the `>=` + `NOT (key = ?)` of [PostgreSQLDialect] would first walk every record with the key
+     * (0.5 ms instead of 0.04 ms for 850 duplicates, the partial key of MUDB043L). It does not depend on, nor change,
+     * the state of the file.
+     */
+    fun getPositionFoundSqlStatement(method: PositioningMethod, keys: List<String>): Pair<String, List<String>> {
+        checkKeys(keys)
+        val conditions = when {
+            !rrnMode -> listOf(lexicographicCondition(keys, method, true, null))
+            else -> directRrnExpr()?.let { expr -> buildRrnDirectPositioningConditions(expr, keys[0], method, true) }
+                ?: dialect.buildPositioningConditions(effectiveKeys, keys, method, true, ::buildReplacements)
+        }
+        val columns = effectiveKeys.indices.joinToString(", ") { keyExpr(it) }
+        var sql = conditions.joinToString(" UNION ALL ") { (where, _) ->
+            "SELECT $columns FROM ${quotedTableName()} WHERE ${restrictedToSession(where)}"
+        } + effectiveKeys.indices.joinToString(prefix = " ORDER BY ", separator = ", ") { "${keyExpr(it)} ${keyOrder(it, true)}" }
+        dialect.pageSize()?.let { sql += " FETCH FIRST 1 ROWS ONLY" }
+        return Pair(sql, conditions.flatMap { withSessionParam(it.second) })
+    }
+
     fun getSQLStatement(): Pair<String, List<String>> {
         pagedPlainRead = false
         pageFactor = 1

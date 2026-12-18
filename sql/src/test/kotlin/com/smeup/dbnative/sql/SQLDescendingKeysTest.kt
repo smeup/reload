@@ -45,6 +45,8 @@ class SQLDescendingKeysTest {
         private const val TABLE = "P17FILE"
         private const val L1 = "P17L1"
         private const val L2 = "P17L2"
+        private const val PF = "P17FILE_PF"
+        private const val L0 = "P17L0"
         private lateinit var base: SQLDBMManager
         private lateinit var managers: Map<String, SQLDBMManager>
 
@@ -76,6 +78,8 @@ class SQLDescendingKeysTest {
             managers.values.forEach {
                 it.registerMetadata(FileMetadata(L1, TABLE, fields, listOf("KA", "KC"), setOf("KA")), true)
                 it.registerMetadata(FileMetadata(L2, TABLE, fields, listOf("KA", "KC"), setOf("KC")), true)
+                it.registerMetadata(FileMetadata(PF, TABLE, fields, emptyList()), true)
+                it.registerMetadata(FileMetadata(L0, TABLE, fields, listOf("KA", "KC")), true)
             }
         }
 
@@ -115,6 +119,64 @@ class SQLDescendingKeysTest {
     }
 
     private fun DBFile.n(times: Int, op: DBFile.() -> Result) = (1..times).map { op().vv() }
+
+    /**
+     * `%FOUND` after SETLL/SETGT ([DBFile.setllFound], [DBFile.setgtFound]): a record at or after / after the key in the
+     * key order of the file, by RRN for the physical file without keys. P17L0 has KA, KC ascending. Expected values:
+     * programs FOUNDSET (steps Fnn, Ann, Unn) and FOUNDF2 (steps Snn) of smeuperp docs/ibmi-proof, run on IBM i (V7R5, 2026-12-18, jariko issue 859);
+     * *LOVAL / *HIVAL of the 5S0 key are -99999 / 99999.
+     */
+    @Test
+    fun foundAfterSetllAndSetgt() {
+        fun found(file: String, label: String, expected: Boolean, probe: DBFile.() -> Boolean) =
+            check(file, label, expected.toString()) { listOf(probe().toString()) }
+        found(L2, "F01 SETLL 300/5", false) { setllFound(listOf("300", "5")) }
+        found(L2, "F02 SETLL 300/15", true) { setllFound(listOf("300", "15")) }
+        found(L2, "F03 SETGT 300/10", false) { setgtFound(listOf("300", "10")) }
+        found(L2, "F04 SETGT 300/20", true) { setgtFound(listOf("300", "20")) }
+        found(L1, "F05 SETLL 100/25", false) { setllFound(listOf("100", "25")) }
+        found(L1, "F06 SETLL 100/15", true) { setllFound(listOf("100", "15")) }
+        found(L1, "F07 SETGT 100/20", false) { setgtFound(listOf("100", "20")) }
+        found(L1, "F08 SETGT 300/20", true) { setgtFound(listOf("300", "20")) }
+        found(L2, "F09 SETLL 300", true) { setllFound(listOf("300")) }
+        found(L2, "F10 SETGT 300", false) { setgtFound(listOf("300")) }
+        found(L2, "F11 SETGT 200", true) { setgtFound(listOf("200")) }
+        found(L1, "F12 SETLL 100", true) { setllFound(listOf("100")) }
+        found(L1, "F13 SETGT 100", false) { setgtFound(listOf("100")) }
+        found(L1, "F14 SETGT 200", true) { setgtFound(listOf("200")) }
+        found(L2, "F15 SETLL 50", true) { setllFound(listOf("50")) }
+        found(L1, "F16 SETLL 999", true) { setllFound(listOf("999")) }
+        found(L2, "F17 SETLL *LOVAL", true) { setllFound(listOf("-99999")) }
+        found(L2, "F18 SETLL *HIVAL", false) { setllFound(listOf("99999")) }
+        found(L2, "F19 SETGT *HIVAL", false) { setgtFound(listOf("99999")) }
+        found(L2, "F20 SETGT *LOVAL", true) { setgtFound(listOf("-99999")) }
+        found(L2, "S07 SETLL 999", false) { setllFound(listOf("999")) }
+        found(L2, "S09 SETLL 250", true) { setllFound(listOf("250")) }
+        found(L2, "S11 SETGT 100", true) { setgtFound(listOf("100")) }
+        found(L1, "S13 SETLL 50", false) { setllFound(listOf("50")) }
+        found(L0, "A01 SETLL 300/25", false) { setllFound(listOf("300", "25")) }
+        found(L0, "A02 SETLL 300/15", true) { setllFound(listOf("300", "15")) }
+        found(L0, "A03 SETGT 300/20", false) { setgtFound(listOf("300", "20")) }
+        found(L0, "A04 SETGT 300/10", true) { setgtFound(listOf("300", "10")) }
+        found(L0, "A05 SETLL 300", true) { setllFound(listOf("300")) }
+        found(L0, "A06 SETGT 300", false) { setgtFound(listOf("300")) }
+        found(L0, "A07 SETGT 200", true) { setgtFound(listOf("200")) }
+        found(L0, "A08 SETLL 999", false) { setllFound(listOf("999")) }
+        found(L0, "A09 SETLL 50", true) { setllFound(listOf("50")) }
+        found(L0, "A10 SETGT 200/10", true) { setgtFound(listOf("200", "10")) }
+        found(L0, "A11 SETLL 200/35", true) { setllFound(listOf("200", "35")) }
+        found(PF, "U01 SETLL RRN 7", true) { setllFound(listOf("7")) }
+        found(PF, "U02 SETLL RRN 8", false) { setllFound(listOf("8")) }
+        found(PF, "U03 SETGT RRN 7", false) { setgtFound(listOf("7")) }
+        found(PF, "U04 SETGT RRN 6", true) { setgtFound(listOf("6")) }
+        found(PF, "U05 SETLL RRN 1", true) { setllFound(listOf("1")) }
+        // the probe neither moves the position nor breaks a read in progress (pages of 2 rows)
+        check(L2, "SETLL 200 probe READ x3", "R4 R1 R5") {
+            setll("200")
+            setllFound(listOf("999"))
+            n(1) { read() } + setgtFound(listOf("300")).let { n(2) { read() } }
+        }
+    }
 
     @Test
     fun p17l1KaDescendingKcAscending() {
