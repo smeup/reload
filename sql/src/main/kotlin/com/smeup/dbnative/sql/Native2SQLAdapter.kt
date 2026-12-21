@@ -169,7 +169,10 @@ class Native2SQL(
     private class Tie(val expr: String, val alias: String, val placeholder: String)
 
     private val ties: List<Tie> by lazy {
-        val rrn = Tie(dialect.rrnSelectExpression(quotedTableName()), RRN_COLUMN, dialect.rrnParameterPlaceholder())
+        // a join logical file is read through a derived table: its RRN is the `__RNN` column the derived table projects
+        // (see [joinSource]), the dialect's expression is used inside it
+        val rrnExpr = if (fileMetadata.isJoin) "${quotedTableName()}.\"__RNN\"" else dialect.rrnSelectExpression(quotedTableName())
+        val rrn = Tie(rrnExpr, RRN_COLUMN, dialect.rrnParameterPlaceholder())
         if (!fileMetadata.isJoin) listOf(rrn)
         else listOf(rrn) + joinTieColumns().mapIndexed { i, column ->
             Tie("\"${column.name}\"", "$TIE_COLUMN_PREFIX${i + 1}__", if (column.isRrn) dialect.rrnParameterPlaceholder() else "?")
@@ -231,9 +234,6 @@ class Native2SQL(
     }
 
     private fun joinSource(): String {
-        require(dialect.requiresRrnColumn()) {
-            "Join logical file ${fileMetadata.name}: not supported by this dialect (its RRN is not the __RNN column of the primary file)"
-        }
         require(hasRrnColumn) {
             "Join logical file ${fileMetadata.name}: its primary file ${fileMetadata.tableName} has no __RNN column, the records cannot be ordered"
         }
@@ -245,6 +245,8 @@ class Native2SQL(
         val primary = fileMetadata.tableName
         val joined = fileMetadata.joins.map { it.to }.toSet()
         fun quoted(table: String, column: String) = "\"$table\".\"$column\""
+        // the RRN of a table of the join as the dialect writes it: the `__RNN` column, or DB2 for i's RRN() of the table
+        fun rrnOf(table: String) = dialect.rrnSelectExpression("\"$table\"")
         val columns = fileMetadata.fields.map { field ->
             val table = field.joinRef.ifEmpty { primary }
             // a record of the primary file with no match (JDFTVAL): the fields of the others take their default value,
@@ -255,10 +257,10 @@ class Native2SQL(
                 "${quoted(table, field.name)} AS \"${field.name}\""
             }
         } + listOfNotNull(
-            quoted(primary, "__RNN").takeIf { hasRrnColumn }?.plus(" AS \"__RNN\""),
+            rrnOf(primary).takeIf { hasRrnColumn }?.plus(" AS \"__RNN\""),
             quoted(primary, SESSION_ID_COLUMN).takeIf { sessionId != null }?.plus(" AS \"$SESSION_ID_COLUMN\"")
         ) + joinTieColumns().map { tie ->
-            val column = quoted(tie.table, tie.column)
+            val column = if (tie.isRrn) rrnOf(tie.table) else quoted(tie.table, tie.column)
             // no match (JDFTVAL): the default value, as for the fields
             (if (leftJoin) "COALESCE($column, ${if (tie.numeric) "0" else "''"})" else column) + " AS \"${tie.name}\""
         }

@@ -99,9 +99,12 @@ class SQLDBFile(
     init {
         // a join logical file whose metadata cannot be read fails when it is opened, not as an end of file at the first read
         if (fileMetadata.isJoin) {
-            fileMetadata.joins.forEach { join ->
-                require(connection.hasColumnCached(join.to, "__RNN")) {
-                    "Join logical file ${fileMetadata.name}: the joined file ${join.to} has no __RNN column, the records cannot be ordered"
+            // DB2 for i has no __RNN column: its RRN() function gives the RRN of every table of the join
+            if (dialect.requiresRrnColumn()) {
+                fileMetadata.joins.forEach { join ->
+                    require(connection.hasColumnCached(join.to, "__RNN")) {
+                        "Join logical file ${fileMetadata.name}: the joined file ${join.to} has no __RNN column, the records cannot be ordered"
+                    }
                 }
             }
             adapter.checkJoin()
