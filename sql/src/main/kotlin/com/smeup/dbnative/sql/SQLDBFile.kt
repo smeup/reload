@@ -95,6 +95,18 @@ class SQLDBFile(
     }
 
     private val adapter: Native2SQL by lazy { Native2SQL(this.fileMetadata, dialect, hasRrnColumn, sessionId) }
+
+    init {
+        // a join logical file whose metadata cannot be read fails when it is opened, not as an end of file at the first read
+        if (fileMetadata.isJoin) {
+            fileMetadata.joins.forEach { join ->
+                require(connection.hasColumnCached(join.to, "__RNN")) {
+                    "Join logical file ${fileMetadata.name}: the joined file ${join.to} has no __RNN column, the records cannot be ordered"
+                }
+            }
+            adapter.checkJoin()
+        }
+    }
     private var eof: Boolean = false
     private var rowsInCurrentPage: Int = 0
 
@@ -309,6 +321,7 @@ class SQLDBFile(
     }
 
     override fun write(record: Record): Result {
+        requireNotJoin("WRITE")
         lastNativeMethod = NativeMethod.write
         val telemetrySpan = TelemetrySpan("WRITE Execution")
         logEvent(LoggingKey.native_access_method) {
@@ -352,6 +365,7 @@ class SQLDBFile(
     */
 
     override fun update(record: Record): Result {
+        requireNotJoin("UPDATE")
         require(getResultSet() != null) {
             "Positioning required before update "
         }
@@ -401,6 +415,7 @@ class SQLDBFile(
 
 
     override fun delete(record: Record): Result {
+        requireNotJoin("DELETE")
         lastNativeMethod = NativeMethod.delete
         val telemetrySpan = TelemetrySpan("DELETE Execution")
         logEvent(LoggingKey.native_access_method) {
@@ -427,6 +442,13 @@ class SQLDBFile(
         telemetrySpan.endSpan()
         if (!connection.autoCommit) connection.commit()
         return Result(record)
+    }
+
+    /** A join logical file is read-only, as on IBM i: its records are not records of a table. */
+    private fun requireNotJoin(operation: String) {
+        if (fileMetadata.isJoin) {
+            throw UnsupportedOperationException("$operation refused: ${fileMetadata.name} is a join logical file, it is read-only")
+        }
     }
 
     private fun currentRrn(cause: SQLException?): Long =
@@ -537,7 +559,7 @@ class SQLDBFile(
                 // call) must keep RRN_COLUMN - only the Result handed back to the RPG side has it
                 // stripped, so it never leaks into the RPG-visible field set.
                 actualRecord = result.record.duplicate()
-                result.rrn = result.record.remove(RRN_COLUMN)?.trim()?.toLongOrNull()
+                result.rrn = adapter.takeRrn(result.record)?.trim()?.toLongOrNull()
                 rowsInCurrentPage++
                 eof = false
                 found = true

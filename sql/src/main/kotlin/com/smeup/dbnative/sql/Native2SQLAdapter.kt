@@ -44,6 +44,10 @@ class ReadInstruction(var method: ReadMethod, var keys: List<String>) {
  *  into [com.smeup.dbnative.file.Result.rrn] instead. */
 internal const val RRN_COLUMN = "RRN__"
 
+/** Prefix of the aliases of the other columns that order the records of a join logical file with the same key (`TIE1__`...),
+ *  projected next to [RRN_COLUMN]; [SQLDBFile] takes them out of the record, as it does the RRN. */
+internal const val TIE_COLUMN_PREFIX = "TIE"
+
 /** Growth of the page size at each resume of a paged read, and its cap (times [SQLDialect.pageSize]). */
 private const val PAGE_GROWTH = 10
 private const val MAX_PAGE_FACTOR = 100
@@ -99,19 +103,19 @@ class Native2SQL(
      *  It lets a READ/READP issued right after the CHAIN continue from that record, as on IBM i. */
     private var lastChainedKeys: List<String>? = null
 
-    /** RRN of the record of [lastChainedKeys] (null for unkeyed files, or when the table has no `__RNN`). */
-    private var lastChainedRrn: String? = null
+    /** [ties] values of the record of [lastChainedKeys] (null for unkeyed files, or when the table has no `__RNN`). */
+    private var lastChainedTie: List<String>? = null
 
-    /** Set by the READ/READP... issued right after a CHAIN: RRN of the chained record. While set, the positioning
+    /** Set by the READ/READP... issued right after a CHAIN: [ties] values of the chained record. While set, the positioning
      *  query also returns the records with the SAME key as the chained one that follow (precede) it by RRN, so
      *  duplicate keys are not skipped. Cleared by any new positioning, by CHAIN and by the page resume. */
-    private var continuationRrn: String? = null
+    private var continuationTie: List<String>? = null
 
     /** State before the last CHAIN, to put it back when the CHAIN finds nothing (see [chainNotFound]). */
     private class StateBeforeChain(
         val read: ReadInstruction?,
         val positioning: PositioningInstruction?,
-        val continuationRrn: String?
+        val continuationTie: List<String>?
     )
     private var stateBeforeChain: StateBeforeChain? = null
 
@@ -155,6 +159,124 @@ class Native2SQL(
 
     private fun quotedTableName(): String = "\"${fileMetadata.tableName}\""
 
+    /**
+     * What orders the records that share a key, after the key: [expr] (an expression of the outer query), the [alias] it is
+     * projected as, and the [placeholder] to bind its value to. For a table it is only the RRN (alias [RRN_COLUMN]),
+     * which is unique. For a join logical file the records with the same key come, as on IBM i (RPGPROOF24), in the order
+     * of the RRN of the primary file, then the `dupSeq` fields (JDUPSEQ) and the RRN of the joined file, for each join: the
+     * RRN of the primary file is not enough, one primary record has as many join records as it has matching records.
+     */
+    private class Tie(val expr: String, val alias: String, val placeholder: String)
+
+    private val ties: List<Tie> by lazy {
+        val rrn = Tie(dialect.rrnSelectExpression(quotedTableName()), RRN_COLUMN, dialect.rrnParameterPlaceholder())
+        if (!fileMetadata.isJoin) listOf(rrn)
+        else listOf(rrn) + joinTieColumns().mapIndexed { i, column ->
+            Tie("\"${column.name}\"", "$TIE_COLUMN_PREFIX${i + 1}__", if (column.isRrn) dialect.rrnParameterPlaceholder() else "?")
+        }
+    }
+
+    /** The values of [ties] of [record] (the record as read), null when it has not the RRN of the primary file. */
+    private fun tieValues(record: Record): List<String>? {
+        val rrn = record[RRN_COLUMN]?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return listOf(rrn) + ties.drop(1).map { record[it.alias]?.trim().orEmpty() }
+    }
+
+    /** Takes the tie columns of the read side out of [record], to give it to the RPG side. Returns the RRN. */
+    fun takeRrn(record: Record): String? {
+        extraTieAliases.forEach { record.remove(it) }
+        return record.remove(RRN_COLUMN)
+    }
+
+    private val extraTieAliases: List<String> by lazy { ties.drop(1).map { it.alias } }
+
+    /** `ORDER BY` terms of [ties], in [order]. */
+    private fun tieOrderTerms(order: String): List<String> = ties.map { "\"${it.alias}\" $order" }
+
+    /**
+     * What every statement reads `FROM`: the table of the file or, for a join logical file, its join as a derived table
+     * named as the primary file ([quotedTableName]), so that the rest of the SQL (the keys, the RRN expression, the
+     * select/omit rules) is written as for a table. The derived table projects the fields of the metadata, the `__RNN` of
+     * the primary file (as on IBM i, the RRN of a record of a join logical file is the one of its primary file) and, for a
+     * session table, `__SID`. The engine merges it into the outer query, so the key conditions reach the tables.
+     */
+    private val fromSource: String by lazy { if (fileMetadata.isJoin) joinSource() else quotedTableName() }
+
+    /** Fails now, with a clear message, if the metadata of a join logical file cannot be read (a read swallows the error
+     *  of its query, which would only show as the end of the file). Called when the file is opened. */
+    fun checkJoin() {
+        fromSource
+    }
+
+    private class JoinTieColumn(val name: String, val isRrn: Boolean, val table: String, val column: String, val numeric: Boolean)
+
+    /** The columns, after the RRN of the primary file, that order the records of a join logical file with the same key
+     *  (see [Tie]), named `__TIE1`...: for each join its `dupSeq` fields, then the RRN of the joined file. */
+    private fun joinTieColumns(): List<JoinTieColumn> {
+        val columns = mutableListOf<JoinTieColumn>()
+        fileMetadata.joins.forEach { join ->
+            join.dupSeq.forEach { dup ->
+                require(!dup.trim().uppercase().endsWith(" DESC")) {
+                    "Join logical file ${fileMetadata.name}: JDUPSEQ in descending order (\"$dup\") is not supported yet"
+                }
+                val name = dup.trim().removeSuffix(" ASC").trim()
+                val field = requireNotNull(fileMetadata.fields.find { it.name == name }) {
+                    "Join logical file ${fileMetadata.name}: JDUPSEQ field $name is not among its fields"
+                }
+                columns += JoinTieColumn("__TIE${columns.size + 1}", false, join.to, name, field.numeric)
+            }
+            columns += JoinTieColumn("__TIE${columns.size + 1}", true, join.to, "__RNN", true)
+        }
+        return columns
+    }
+
+    private fun joinSource(): String {
+        require(dialect.requiresRrnColumn()) {
+            "Join logical file ${fileMetadata.name}: not supported by this dialect (its RRN is not the __RNN column of the primary file)"
+        }
+        require(hasRrnColumn) {
+            "Join logical file ${fileMetadata.name}: its primary file ${fileMetadata.tableName} has no __RNN column, the records cannot be ordered"
+        }
+        val leftJoin = when (fileMetadata.joinType.uppercase().removeSuffix(" OUTER")) {
+            "INNER", "" -> false
+            "LEFT" -> true
+            else -> throw IllegalArgumentException("Join logical file ${fileMetadata.name}: unknown joinType \"${fileMetadata.joinType}\" (INNER or LEFT expected)")
+        }
+        val primary = fileMetadata.tableName
+        val joined = fileMetadata.joins.map { it.to }.toSet()
+        fun quoted(table: String, column: String) = "\"$table\".\"$column\""
+        val columns = fileMetadata.fields.map { field ->
+            val table = field.joinRef.ifEmpty { primary }
+            // a record of the primary file with no match (JDFTVAL): the fields of the others take their default value,
+            // 0 or blanks, not NULL
+            if (leftJoin && table in joined) {
+                "COALESCE(${quoted(table, field.name)}, ${if (field.numeric) "0" else "''"}) AS \"${field.name}\""
+            } else {
+                "${quoted(table, field.name)} AS \"${field.name}\""
+            }
+        } + listOfNotNull(
+            quoted(primary, "__RNN").takeIf { hasRrnColumn }?.plus(" AS \"__RNN\""),
+            quoted(primary, SESSION_ID_COLUMN).takeIf { sessionId != null }?.plus(" AS \"$SESSION_ID_COLUMN\"")
+        ) + joinTieColumns().map { tie ->
+            val column = quoted(tie.table, tie.column)
+            // no match (JDFTVAL): the default value, as for the fields
+            (if (leftJoin) "COALESCE($column, ${if (tie.numeric) "0" else "''"})" else column) + " AS \"${tie.name}\""
+        }
+        val kind = if (leftJoin) "LEFT JOIN" else "INNER JOIN"
+        val joins = fileMetadata.joins.joinToString(" ") { join ->
+            val on = join.fields.joinToString(" AND ") { pair ->
+                val (left, right) = pair.split("=").map { it.trim() }.also {
+                    require(it.size == 2 && it.all { name -> name.isNotEmpty() }) {
+                        "Join logical file ${fileMetadata.name}: join field \"$pair\" is not <field>=<field>"
+                    }
+                }
+                "${quoted(join.from, left)} = ${quoted(join.to, right)}"
+            }
+            "$kind \"${join.to}\" ON $on"
+        }
+        return "(SELECT ${columns.joinToString(", ")} FROM ${quotedTableName()} $joins) AS ${quotedTableName()}"
+    }
+
     /** [SQLDialect.rrnSelectExpression] for this file's table - a complete SQL expression, not a
      *  bare identifier - but only consulted as a *key* in RRN mode: a keyed file's positioning is
      *  always by its real key columns, never by RRN, so outside RRN mode this is null. (The RRN is
@@ -182,8 +304,8 @@ class Native2SQL(
     private fun outerColumns(): String {
         val fieldColumns = fileMetadata.fields.map { "\"${it.name}\"" }
         if (!hasRrnColumn) return fieldColumns.joinToString(", ")
-        val rrnColumn = "${dialect.rrnSelectExpression(quotedTableName())} AS \"$RRN_COLUMN\""
-        return (fieldColumns + rrnColumn).joinToString(", ")
+        val tieColumns = ties.map { "${it.expr} AS \"${it.alias}\"" }
+        return (fieldColumns + tieColumns).joinToString(", ")
     }
 
     private fun checkPositioning() {
@@ -234,8 +356,8 @@ class Native2SQL(
         lastPositioningInstruction = PositioningInstruction(method, keys)
         lastReadInstruction = null
         lastChainedKeys = null
-        lastChainedRrn = null
-        continuationRrn = null
+        lastChainedTie = null
+        continuationTie = null
     }
 
     /**
@@ -244,7 +366,7 @@ class Native2SQL(
      */
     fun setChainedRecord(record: Record) {
         lastChainedKeys = effectiveKeys.map { record[it].orEmpty() }
-        lastChainedRrn = if (rrnMode || !hasRrnColumn) null else record[RRN_COLUMN]?.trim()?.takeIf { it.isNotEmpty() }
+        lastChainedTie = if (rrnMode || !hasRrnColumn) null else tieValues(record)
         stateBeforeChain = null
     }
 
@@ -256,15 +378,15 @@ class Native2SQL(
         val before = stateBeforeChain
         stateBeforeChain = null
         lastChainedKeys = null
-        lastChainedRrn = null
-        continuationRrn = null
+        lastChainedTie = null
+        continuationTie = null
         when {
             before == null || (before.read == null && before.positioning == null) -> clear()
             before.read == null -> {
                 // SETLL/SETGT still waiting for its read
                 lastPositioningInstruction = before.positioning
                 lastReadInstruction = null
-                continuationRrn = before.continuationRrn
+                continuationTie = before.continuationTie
             }
             previousRecord != null -> {
                 // something was read: continue from the last record read, as after a successful CHAIN of it
@@ -313,7 +435,7 @@ class Native2SQL(
         var executeQuery = false
         val chainedKeys = lastChainedKeys
         if (method == ReadMethod.CHAIN) {
-            stateBeforeChain = StateBeforeChain(lastReadInstruction, lastPositioningInstruction, continuationRrn)
+            stateBeforeChain = StateBeforeChain(lastReadInstruction, lastPositioningInstruction, continuationTie)
         } else {
             stateBeforeChain = null
         }
@@ -323,11 +445,11 @@ class Native2SQL(
             // would, and (keyed file with __RNN) following the duplicates of that key by RRN.
             lastPositioningInstruction = PositioningInstruction(
                 if (method.forward) PositioningMethod.SETGT else PositioningMethod.SETLL, chainedKeys)
-            continuationRrn = lastChainedRrn
+            continuationTie = lastChainedTie
             lastReadInstruction = null
         }
         lastChainedKeys = null
-        lastChainedRrn = null
+        lastChainedTie = null
         when (method) {
             // READE/READPE with keys different from those of the last positioning (SETLL/SETGT) are legal: as on
             // IBM i the record reached is compared with the READE/READPE keys (lastReadMatchRecord) and the
@@ -337,7 +459,7 @@ class Native2SQL(
             ReadMethod.READP -> checkPositioning()
             ReadMethod.CHAIN -> {
                 lastPositioningInstruction = null
-                continuationRrn = null
+                continuationTie = null
                 executeQuery = true
             }
         }
@@ -355,8 +477,8 @@ class Native2SQL(
         lastReadInstruction = null
         lastPositioningInstruction = null
         lastChainedKeys = null
-        lastChainedRrn = null
-        continuationRrn = null
+        lastChainedTie = null
+        continuationTie = null
         stateBeforeChain = null
     }
 
@@ -412,7 +534,7 @@ class Native2SQL(
     private fun chainOrderBy(givenKeys: Int): String {
         if (rrnMode) return ""
         val order = (givenKeys until effectiveKeys.size).map { "\"${effectiveKeys[it]}\" ${keyOrder(it, true)}" } +
-                listOfNotNull("\"$RRN_COLUMN\" ASC".takeIf { hasRrnColumn })
+                (if (hasRrnColumn) tieOrderTerms("ASC") else emptyList())
         return if (order.isEmpty()) "" else order.joinToString(prefix = " ORDER BY ", separator = ", ")
     }
 
@@ -439,26 +561,38 @@ class Native2SQL(
         return listOf(Pair("$expr ${cmp.symbol} ${dialect.rrnParameterPlaceholder()}", buildReplacements(listOf(positioningKey))))
     }
 
-    /** Records with exactly the key [keys] that come after ([forward]) / before the record with RRN [rrn]. */
-    private fun sameKeyByRrn(keys: List<String>, rrn: String, forward: Boolean): Pair<String, List<String>> {
-        val sameKey = effectiveKeys.joinToString(" AND ") { "\"$it\" = ?" }
-        val cmp = if (forward) Comparison.GT else Comparison.LT
-        val where = "$sameKey AND ${dialect.rrnSelectExpression(quotedTableName())} ${cmp.symbol} ${dialect.rrnParameterPlaceholder()}"
-        return Pair(where, buildReplacements(keys) + rrn)
+    /** `<tie> > ?`, or for several ties the lexicographic one: `(t0 > ? OR (t0 = ? AND (t1 > ? OR ...)))`. [values]: one per tie.
+     *  Returns the condition and its parameters. With the RRN only it is the plain `rrn > ?` of a table. */
+    private fun afterTie(values: List<String>, cmp: Comparison): Pair<String, List<String>> {
+        var where = "${ties.last().expr} ${cmp.symbol} ${ties.last().placeholder}"
+        var params = listOf(values.last())
+        for (i in ties.size - 2 downTo 0) {
+            val t = ties[i]
+            where = "(${t.expr} ${cmp.symbol} ${t.placeholder} OR (${t.expr} = ${t.placeholder} AND $where))"
+            params = listOf(values[i], values[i]) + params
+        }
+        return Pair(where, params)
     }
 
-    /** Records after ([forward]) / before the record with key [keys] and RRN [rrn], in key then RRN order, as one
+    /** Records with exactly the key [keys] that come after ([forward]) / before the record with ties [tie]. */
+    private fun sameKeyByTie(keys: List<String>, tie: List<String>, forward: Boolean): Pair<String, List<String>> {
+        val sameKey = effectiveKeys.joinToString(" AND ") { "\"$it\" = ?" }
+        val (after, params) = afterTie(tie, if (forward) Comparison.GT else Comparison.LT)
+        return Pair("$sameKey AND $after", buildReplacements(keys) + params)
+    }
+
+    /** Records after ([forward]) / before the record with key [keys] and ties [tie], in key then tie order, as one
      *  row-value comparison (see [SQLDialect.continuesByRowValue]). */
-    private fun afterKeyAndRrn(keys: List<String>, rrn: String, forward: Boolean): Pair<String, List<String>> {
-        val lhs = (effectiveKeys.map { "\"$it\"" } + dialect.rrnSelectExpression(quotedTableName())).joinToString(", ", "(", ")")
-        val rhs = (effectiveKeys.map { "?" } + dialect.rrnParameterPlaceholder()).joinToString(", ", "(", ")")
+    private fun afterKeyAndTie(keys: List<String>, tie: List<String>, forward: Boolean): Pair<String, List<String>> {
+        val lhs = (effectiveKeys.map { "\"$it\"" } + ties.map { it.expr }).joinToString(", ", "(", ")")
+        val rhs = (effectiveKeys.map { "?" } + ties.map { it.placeholder }).joinToString(", ", "(", ")")
         val cmp = if (forward) Comparison.GT else Comparison.LT
-        return Pair("$lhs ${cmp.symbol} $rhs", buildReplacements(keys) + rrn)
+        return Pair("$lhs ${cmp.symbol} $rhs", buildReplacements(keys) + tie)
     }
 
     /**
      * For a file with a key declared `DESCEND`: the records after ([forward]) / before the position [keys] (then, with
-     * [rrn], after/before that RRN among the duplicates of the key) as ONE predicate, the lexicographic comparison
+     * [tie], after/before those ties among the duplicates of the key) as ONE predicate, the lexicographic comparison
      * written out key by key, each key in its own direction: `k1 >= ? AND (k1 > ? OR (k2 <= ? AND (k2 < ? OR ...)))`
      * (`<` on a descending key). One row-value comparison cannot mix directions, and the per-key UNION makes the
      * engine read and sort the whole key range before `FETCH FIRST` (75 ms per page on 85k rows of PostgreSQL); the
@@ -468,15 +602,15 @@ class Native2SQL(
         keys: List<String>,
         method: PositioningMethod,
         forward: Boolean,
-        rrn: String?
+        tie: List<String>?
     ): Pair<String, List<String>> {
         val (lastCmp, strictCmp) = comparisonFor(method, forward)
         val values = buildReplacements(keys)
         val levels = keys.indices.map { Triple("\"${effectiveKeys[it]}\"", "?", values[it]) to descending[it] } +
-            listOfNotNull(rrn?.let { Triple(dialect.rrnSelectExpression(quotedTableName()), dialect.rrnParameterPlaceholder(), it) to false })
+            (tie?.let { values -> ties.mapIndexed { i, t -> Triple(t.expr, t.placeholder, values[i]) to false } } ?: emptyList())
         fun directed(cmp: Comparison, desc: Boolean) = if (desc) cmp.reversed() else cmp
         val (last, lastDesc) = levels.last()
-        var where = "${last.first} ${directed(if (rrn != null) strictCmp else lastCmp, lastDesc).symbol} ${last.second}"
+        var where = "${last.first} ${directed(if (tie != null) strictCmp else lastCmp, lastDesc).symbol} ${last.second}"
         var params = listOf(last.third)
         for ((level, desc) in levels.dropLast(1).asReversed()) {
             val (lhs, placeholder, value) = level
@@ -489,26 +623,26 @@ class Native2SQL(
 
     private fun buildDialectPositioningSQL(columns: String, tableName: String, forward: Boolean): Pair<String, List<String>> {
         val inst = lastPositioningInstruction!!
-        val tieBreakRrn = continuationRrn?.takeIf { !rrnMode && hasRrnColumn }
+        val tieBreak = continuationTie?.takeIf { !rrnMode && hasRrnColumn }
         val fullKey = inst.keys.size == effectiveKeys.size
         // one row-value comparison cannot mix directions: a file with a DESCEND key uses the expanded comparison
-        val byRowValue = tieBreakRrn != null && dialect.continuesByRowValue() && fullKey && !hasDescendingKey
-        val rrnInCondition = hasDescendingKey && tieBreakRrn != null && fullKey
+        val byRowValue = tieBreak != null && dialect.continuesByRowValue() && fullKey && !hasDescendingKey
+        val rrnInCondition = hasDescendingKey && tieBreak != null && fullKey
         val conditions = when {
-            byRowValue -> listOf(afterKeyAndRrn(inst.keys, tieBreakRrn!!, forward))
-            hasDescendingKey -> listOf(lexicographicCondition(inst.keys, inst.method, forward, tieBreakRrn.takeIf { rrnInCondition }))
+            byRowValue -> listOf(afterKeyAndTie(inst.keys, tieBreak!!, forward))
+            hasDescendingKey -> listOf(lexicographicCondition(inst.keys, inst.method, forward, tieBreak.takeIf { rrnInCondition }))
             else -> directRrnExpr()?.let { expr ->
                 buildRrnDirectPositioningConditions(expr, inst.keys[0], inst.method, forward)
             } ?: dialect.buildPositioningConditions(effectiveKeys, inst.keys, inst.method, forward, ::buildReplacements)
         }
-        val allConditions = if (tieBreakRrn == null || byRowValue || rrnInCondition) conditions else conditions + sameKeyByRrn(inst.keys, tieBreakRrn, forward)
+        val allConditions = if (tieBreak == null || byRowValue || rrnInCondition) conditions else conditions + sameKeyByTie(inst.keys, tieBreak, forward)
         var sql = allConditions.joinToString(" UNION ") { (where, _) ->
             "SELECT $columns FROM $tableName WHERE ${restrictedToSession(where)}"
         } + " ${getSQLOrderByClause()}"
-        if (tieBreakRrn != null || pagedByRrn) {
+        if (tieBreak != null || pagedByRrn) {
             // duplicates of a key are read in RRN order (arrival order): needed by the chain continuation and by the
             // page resume, which both continue after a row by RRN
-            sql += ", \"$RRN_COLUMN\" ${getSortOrder().symbol}"
+            sql += ", " + tieOrderTerms(getSortOrder().symbol).joinToString(", ")
         }
         pageSize()?.let { sql += " FETCH FIRST $it ROWS ONLY" }
         return Pair(sql, allConditions.flatMap { withSessionParam(it.second) })
@@ -556,8 +690,8 @@ class Native2SQL(
         // the page may have ended in the middle of the rows that share the key of the last one: the rows of that key
         // that follow it (precede it, backward) by RRN are still to be read, so the resume goes on after its RRN and
         // not after its key (file without __RNN: not possible, the resume stays strictly after the key)
-        continuationRrn = if (pagedByRrn) lastRecord[RRN_COLUMN]?.trim()?.takeIf { it.isNotEmpty() } else null
-        return buildDialectPositioningSQL(outerColumns(), quotedTableName(), forward)
+        continuationTie = if (pagedByRrn) tieValues(lastRecord) else null
+        return buildDialectPositioningSQL(outerColumns(), fromSource, forward)
     }
 
     /**
@@ -576,7 +710,7 @@ class Native2SQL(
             (0 until n).map { keyExpr(it) },
             (0 until n).map { placeholderFor(it) },
             Comparison.EQ,
-            quotedTableName(),
+            fromSource,
             filePredicate
         )
         dialect.pageSize()?.let { sql += " FETCH FIRST 1 ROWS ONLY" }
@@ -601,7 +735,7 @@ class Native2SQL(
         }
         val columns = effectiveKeys.indices.joinToString(", ") { keyExpr(it) }
         var sql = conditions.joinToString(" UNION ALL ") { (where, _) ->
-            "SELECT $columns FROM ${quotedTableName()} WHERE ${restrictedToSession(where)}"
+            "SELECT $columns FROM $fromSource WHERE ${restrictedToSession(where)}"
         } + effectiveKeys.indices.joinToString(prefix = " ORDER BY ", separator = ", ") { "${keyExpr(it)} ${keyOrder(it, true)}" }
         dialect.pageSize()?.let { sql += " FETCH FIRST 1 ROWS ONLY" }
         return Pair(sql, conditions.flatMap { withSessionParam(it.second) })
@@ -619,7 +753,7 @@ class Native2SQL(
                     (0 until n).map { keyExpr(it) },
                     (0 until n).map { placeholderFor(it) },
                     Comparison.EQ,
-                    quotedTableName(),
+                    fromSource,
                     filePredicate
                 )
                 // CHAIN uses only the first record of the result: without a cap PostgreSQL ships every row
@@ -628,7 +762,8 @@ class Native2SQL(
                 // fields not given by a partial-key CHAIN, in file order) and, among exact duplicates, the
                 // first arrived (RRN). Opt-in per dialect ([SQLDialect.capsChainToOneRow]): the others keep
                 // the uncapped statement.
-                if (dialect.capsChainToOneRow()) {
+                // a join logical file always: a record of the primary file has as many join records as it has matches
+                if (dialect.capsChainToOneRow() || fileMetadata.isJoin) {
                     sql += chainOrderBy(n) + " FETCH FIRST 1 ROWS ONLY"
                 }
                 return Pair(sql, withSessionParam(lastReadInstruction!!.keys))
@@ -655,7 +790,7 @@ class Native2SQL(
 
     private fun getReadCoherentSql(): Pair<String, List<String>> {
         val columns = outerColumns()
-        val tableName = quotedTableName()
+        val tableName = fromSource
         if (lastPositioningInstruction == null) {
             // A plain, unpositioned READ is always the forward/ascending direction (READP, the
             // only backward case, requires positioning first - see checkPositioning()). For an
@@ -675,7 +810,7 @@ class Native2SQL(
                 val orderBy = directRrnExpr()?.takeIf { hasRrnColumn }?.let { " ORDER BY $it ASC" }.orEmpty()
                 return Pair("SELECT $columns FROM $tableName$where$orderBy", withSessionParam(emptyList()))
             }
-            val orderBy = (effectiveKeys.indices.map { "\"${effectiveKeys[it]}\" ${keyOrder(it, true)}" } + listOfNotNull("\"$RRN_COLUMN\" ASC".takeIf { hasRrnColumn }))
+            val orderBy = (effectiveKeys.indices.map { "\"${effectiveKeys[it]}\" ${keyOrder(it, true)}" } + (if (hasRrnColumn) tieOrderTerms("ASC") else emptyList()))
                 .joinToString(prefix = " ORDER BY ", separator = ", ")
             var sql = "SELECT $columns FROM $tableName$where$orderBy"
             dialect.pageSize()?.let {
@@ -699,12 +834,12 @@ class Native2SQL(
             replacements.addAll(buildReplacements(lastReadInstruction!!.keys))
 
             return Pair(
-                "SELECT $columns FROM ${quotedTableName()} WHERE " +
+                "SELECT $columns FROM $fromSource WHERE " +
                     restrictedToSession(value.removeSuffix(" AND ")),
                 withSessionParam(replacements)
             )
         } else {
-            return buildDialectPositioningSQL(outerColumns(), quotedTableName(), lastReadInstruction!!.method.forward)
+            return buildDialectPositioningSQL(outerColumns(), fromSource, lastReadInstruction!!.method.forward)
         }
     }
 }
