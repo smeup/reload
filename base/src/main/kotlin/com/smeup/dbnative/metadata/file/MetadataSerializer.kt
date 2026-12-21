@@ -46,6 +46,27 @@ object MetadataSerializer {
             fileMetadata.implicitWhere = ""
         }
 
+        // the same for the join attributes (a missing `joins` or `joinType` is a file that is not a join logical file);
+        // an entry of `joins` may also lack `dupSeq`, and a field `joinRef`
+        @Suppress("SENSELESS_COMPARISON")
+        if (fileMetadata.joinType == null) {
+            fileMetadata.joinType = ""
+        }
+        @Suppress("SENSELESS_COMPARISON")
+        if (fileMetadata.joins == null) {
+            fileMetadata.joins = emptyList()
+        }
+        fileMetadata.joins.forEach { join ->
+            @Suppress("SENSELESS_COMPARISON")
+            if (join.dupSeq == null) {
+                join.dupSeq = emptyList()
+            }
+        }
+        fileMetadata.fields = fileMetadata.fields.map { field ->
+            @Suppress("SENSELESS_COMPARISON")
+            if (field.joinRef == null) field.copy(joinRef = "") else field
+        }
+
         // if fileName field is undefined, set it with metadata file name
         if (fileMetadata.tableName.isEmpty()) {
             fileMetadata.tableName = fileName
