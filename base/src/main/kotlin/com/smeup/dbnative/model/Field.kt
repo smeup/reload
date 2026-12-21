@@ -17,4 +17,8 @@
 
 package com.smeup.dbnative.model
 
-data class Field(val name: String, val text:String = "", val numeric:Boolean = false)
+/**
+ * @property joinRef in a join logical file, the file the field comes from (`JREF`/the file of the field in the DDS).
+ * Empty: the primary file ([FileMetadata.tableName]).
+ */
+data class Field @JvmOverloads constructor(val name: String, val text:String = "", val numeric:Boolean = false, val joinRef: String = "")
