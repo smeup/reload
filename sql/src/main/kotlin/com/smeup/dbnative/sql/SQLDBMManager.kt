@@ -40,7 +40,9 @@ open class SQLDBMManager(override val connectionConfig: ConnectionConfig) : DBMa
         // Passed through as-is (absent/non-numeric -> null); each SQLDialect implementation
         // decides what null (and a zero-or-negative value) means for itself.
         val pageSize = connectionConfig.properties["reload.dialect.pageSize"]?.toIntOrNull()
-        if (enabled) SQLDialect.forUrl(connectionConfig.url, pageSize) else DefaultSQLDialect(pageSize)
+        val databaseDialect = SQLDialect.forUrl(connectionConfig.url, pageSize)
+        // Switching the dialect off changes how the queries are written, not what the database can store
+        if (enabled) databaseDialect else DefaultSQLDialect(pageSize, databaseDialect.storesNulCharacter())
     }
 
     protected val openedFiles = mutableListOf<SQLDBFile>()

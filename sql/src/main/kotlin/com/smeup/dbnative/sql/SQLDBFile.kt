@@ -110,6 +110,16 @@ class SQLDBFile(
             adapter.checkJoin()
         }
     }
+
+    private val storesNulCharacter = dialect.storesNulCharacter()
+
+    /** [value] as the database can store it, see [SQLDialect.storesNulCharacter]. */
+    private fun storable(value: String): String =
+        if (storesNulCharacter || value.indexOf('\u0000') < 0) value else value.replace('\u0000', ' ')
+
+    /** Same as [storable], for the keys: converted before they reach [adapter], which compares them with the records read. */
+    private fun storableKeys(keys: List<String>): List<String> = if (storesNulCharacter) keys else keys.map { storable(it) }
+
     private var eof: Boolean = false
     private var rowsInCurrentPage: Int = 0
 
@@ -130,7 +140,7 @@ class SQLDBFile(
         lastNativeMethod = NativeMethod.setll
         logEvent(LoggingKey.native_access_method) { "Executing setll on keys $keys" }
 
-        adapter.setPositioning(PositioningMethod.SETLL, keys)
+        adapter.setPositioning(PositioningMethod.SETLL, storableKeys(keys))
         return true
     }
 
@@ -142,7 +152,7 @@ class SQLDBFile(
         lastNativeMethod = NativeMethod.setgt
         logEvent(LoggingKey.native_access_method) { "Executing setgt on keys $keys" }
 
-        adapter.setPositioning(PositioningMethod.SETGT, keys)
+        adapter.setPositioning(PositioningMethod.SETGT, storableKeys(keys))
         return true
     }
 
@@ -152,7 +162,7 @@ class SQLDBFile(
 
     /** One-row query of [Native2SQL.getPositionFoundSqlStatement], on its own statement: the read cursor is untouched. */
     private fun positionFound(method: PositioningMethod, keys: List<String>): Boolean {
-        val (sql, values) = adapter.getPositionFoundSqlStatement(method, keys)
+        val (sql, values) = adapter.getPositionFoundSqlStatement(method, storableKeys(keys))
         logEvent(LoggingKey.read_data) { "Probing $method on keys $keys: $sql with bindings: $values" }
         val found: Boolean
         measureTimeMillis {
@@ -174,7 +184,7 @@ class SQLDBFile(
         lastNativeMethod = NativeMethod.chain
         logEvent(LoggingKey.native_access_method) { "Executing chain on keys $keys" }
         val recordBeforeChain = actualRecord
-        adapter.setRead(ReadMethod.CHAIN, keys)
+        adapter.setRead(ReadMethod.CHAIN, storableKeys(keys))
         val result: Result
         measureTimeMillis {
             executeQuery(adapter.getSQLStatement())
@@ -272,7 +282,7 @@ class SQLDBFile(
         val read: Result
         var queryError = false
         measureTimeMillis {
-            if (adapter.setRead(ReadMethod.READE, keys)) {
+            if (adapter.setRead(ReadMethod.READE, storableKeys(keys))) {
                 try {
                     executeQuery(adapter.getSQLStatement())
                 } catch (e: Exception) {
@@ -305,7 +315,7 @@ class SQLDBFile(
         val read: Result
         var queryError = false
         measureTimeMillis {
-            if (adapter.setRead(ReadMethod.READPE, keys)) {
+            if (adapter.setRead(ReadMethod.READPE, storableKeys(keys))) {
                 try {
                     executeQuery(adapter.getSQLStatement())
                 } catch (e: Exception) {
@@ -336,7 +346,7 @@ class SQLDBFile(
             val toInsert = sessionId?.let { sid -> record.duplicate().also { it[SESSION_ID_COLUMN] = sid } } ?: record
             val sql = fileMetadata.tableName.insertSQL(toInsert)
             connection.prepareStatement(sql).use { it ->
-                it.bind(toInsert.values.map { it })
+                it.bind(toInsert.values.map { value -> storable(value) })
                 it.execute()
             }
         }.apply {
@@ -388,7 +398,7 @@ class SQLDBFile(
                 // that project a direct RRN expression. It isn't a real column: the caller's record
                 // never has it, and the ResultSet has no updatable "RRN__" to write to either.
                 if (it.key == RRN_COLUMN) return@forEach
-                val fieldValue = record.getValue(it.key)
+                val fieldValue = storable(record.getValue(it.key))
                 if (fieldValue != it.value) {
                     atLeastOneFieldChanged = true
                     changedFields[it.key] = fieldValue
