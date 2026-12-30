@@ -108,6 +108,12 @@ interface SQLDialect {
     fun continuesByRowValue(): Boolean = false
 
     /**
+     * Whether a character column can hold x'00'. RPG programs write it: *LOVAL, and the packed numbers kept in a text
+     * field. Where it cannot be stored, [SQLDBFile] replaces it with a blank in keys and records. Default: true.
+     */
+    fun storesNulCharacter(): Boolean = true
+
+    /**
      * Called once, right after a new physical [Connection] is obtained (opened or borrowed
      * from a pool), before any query runs. Allows dialects to apply connection-scoped setup
      * for the whole lifetime of this connection (e.g. session timeouts, autoCommit mode).
@@ -258,6 +264,9 @@ class PostgreSQLDialect(pageSize: Int? = null) : SQLDialect {
     private val pageSize: Int? = resolvePageSize(pageSize, default = 100)
 
     override fun pageSize(): Int? = pageSize
+
+    // "invalid byte sequence for encoding "UTF8": 0x00": the value is altered, packed numbers in a text field included.
+    override fun storesNulCharacter(): Boolean = false
 
     override fun buildPositioningConditions(
         fileKeys: List<String>,
