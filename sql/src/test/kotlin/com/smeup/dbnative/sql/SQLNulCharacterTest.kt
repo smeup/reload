@@ -16,6 +16,7 @@
  */
 package com.smeup.dbnative.sql
 
+import com.smeup.dbnative.ConnectionConfig
 import com.smeup.dbnative.file.Record
 import com.smeup.dbnative.file.RecordField
 import com.smeup.dbnative.model.CharacterType
@@ -41,8 +42,13 @@ class SQLNulCharacterTest {
     private val packed = "\u0000\u0000\u0001\u0002\u0003\u0004\u0005\u0000\u000F"
     private val low = "\u0000\u0000\u0000"
 
-    private fun withFile(dbType: TestSQLDBType, table: String, test: (SQLDBFile) -> Unit) {
-        dbManagerForTest(dbType).use { manager ->
+    private fun withFile(
+        dbType: TestSQLDBType,
+        table: String,
+        manager: SQLDBMManager = dbManagerForTest(dbType),
+        test: (SQLDBFile) -> Unit
+    ) {
+        manager.use {
             try {
                 val fields = listOf("K" fieldByType CharacterType(3), "T" fieldByType CharacterType(20))
                 createFile(TypedMetadata(table, table, fields, listOf("K")), manager)
@@ -84,29 +90,62 @@ class SQLNulCharacterTest {
 
     @Test
     fun onPostgreSqlNulIsABlank() {
+        assumePostgres()
+        withFile(TestSQLDBType.POSTGRES, "NUL_PG") { checkNulIsABlank(it) }
+    }
+
+    /** `reload.dialect.enabled=false` changes how the queries are written, not what the database can store. */
+    @Test
+    fun onPostgreSqlNulIsABlankAlsoWithTheDialectOff() {
+        assumePostgres()
+        val manager = managerWithDialectOff(TestSQLDBType.POSTGRES.connectionConfig)
+        withFile(TestSQLDBType.POSTGRES, "NUL_PG_OFF", manager) { checkNulIsABlank(it) }
+    }
+
+    /** The same without a database: the dialect is chosen from the url, no connection is opened. */
+    @Test
+    fun nulCharacterDependsOnTheDatabaseNotOnTheDialectSwitch() {
+        listOf(
+            "jdbc:postgresql://localhost/db" to false,
+            "jdbc:as400://localhost/db" to true,
+            "jdbc:hsqldb:mem:db" to true
+        ).forEach { (url, storesNul) ->
+            val config = ConnectionConfig(fileName = "*", url = url, user = "", password = "")
+            assertEquals(storesNul, SQLDBMManager(config).dialect.storesNulCharacter(), url)
+            val off = managerWithDialectOff(config).dialect
+            assertTrue(off is DefaultSQLDialect, url)
+            assertEquals(storesNul, off.storesNulCharacter(), "$url, dialect off")
+        }
+    }
+
+    private fun managerWithDialectOff(config: ConnectionConfig) =
+        SQLDBMManager(config.copy(properties = config.properties + ("reload.dialect.enabled" to "false")))
+
+    private fun assumePostgres() {
         try {
             dbManagerForTest(TestSQLDBType.POSTGRES).use { it.connection.isValid(5) }
         } catch (e: Exception) {
             Assume.assumeNoException("PostgreSQL not reachable, skipping", e)
         }
-        withFile(TestSQLDBType.POSTGRES, "NUL_PG") { file ->
-            file.write(record("AAA", "a\u0000a"))
-            file.write(record(low, "low"))
-            assertEquals("a a", file.textOf("AAA"))
-            file.update(record("AAA", "b\u0000b"))
-            assertEquals("b b", file.textOf("AAA"))
-            // the key is the blank one, for every operation that takes a key
-            assertEquals("low", file.textOf(low))
-            assertEquals("low", file.textOf("   "))
-            assertTrue(file.setllFound(listOf(low)))
-            assertTrue(file.setgtFound(listOf(low)))
-            file.setll(low)
-            assertEquals("low", file.readEqual(low).record["T"]?.trim())
-            file.setgt(low)
-            assertEquals("low", file.readPreviousEqual(low).record["T"]?.trim())
-            file.setgt(low)
-            assertEquals("b b", file.read().record["T"]?.trim())
-            assertFalse(file.chain(low).record.isEmpty())
-        }
+    }
+
+    private fun checkNulIsABlank(file: SQLDBFile) {
+        file.write(record("AAA", "a\u0000a"))
+        file.write(record(low, "low"))
+        assertEquals("a a", file.textOf("AAA"))
+        file.update(record("AAA", "b\u0000b"))
+        assertEquals("b b", file.textOf("AAA"))
+        // the key is the blank one, for every operation that takes a key
+        assertEquals("low", file.textOf(low))
+        assertEquals("low", file.textOf("   "))
+        assertTrue(file.setllFound(listOf(low)))
+        assertTrue(file.setgtFound(listOf(low)))
+        file.setll(low)
+        assertEquals("low", file.readEqual(low).record["T"]?.trim())
+        file.setgt(low)
+        assertEquals("low", file.readPreviousEqual(low).record["T"]?.trim())
+        file.setgt(low)
+        assertEquals("b b", file.read().record["T"]?.trim())
+        assertFalse(file.chain(low).record.isEmpty())
     }
 }
