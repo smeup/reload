@@ -202,7 +202,12 @@ private fun unionPositioningConditions(
     }
 }
 
-class DefaultSQLDialect(pageSize: Int? = null) : SQLDialect {
+class DefaultSQLDialect(
+    pageSize: Int? = null,
+    private val storesNulCharacter: Boolean = true
+) : SQLDialect {
+
+    override fun storesNulCharacter(): Boolean = storesNulCharacter
 
     private val pageSize: Int? = resolvePageSize(pageSize, default = 100)
 
